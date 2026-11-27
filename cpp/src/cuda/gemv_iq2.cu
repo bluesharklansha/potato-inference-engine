@@ -1,0 +1,161 @@
+// ============================================================================
+// gemv_iq2.cu
+// ============================================================================
+#include "cuda/gemv_iq2.cuh"
+#include "iq_grids_cuda.cuh"
+
+namespace dsv41 {
+namespace cuda {
+
+namespace {
+
+__device__ __forceinline__ float h2f(uint16_t h) {
+    const uint32_t sign = (h >> 15) & 1u;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t frac = h & 0x3FFu;
+    float v;
+    if (exp == 0) {
+        v = static_cast<float>(frac) * 5.9604644775390625e-08f;
+    } else if (exp == 31) {
+        v = (frac != 0) ? __int_as_float(0x7fffffff) : __int_as_float(0x7f800000);
+    } else {
+        const uint32_t bits = ((exp - 15 + 127) << 23) | (frac << 13);
+        v = __uint_as_float(bits);
+    }
+    return sign ? -v : v;
+}
+
+// 真实的 IQ2_XXS 网格要用 256 项（kIQ2XXSGridCuda），
+// 旧的 kQuadGridDev[16][8] 只有 16 项且值域是 {-1,0,1}，
+// 与官方（0..255 的无符号网格值 + ksigns 查表定符号）完全不等价。
+// 见 iq_grids_cuda.cuh。
+
+
+__global__ void gemv_iq2_xxs_kernel(const BlockIQ2XXS* __restrict__ w,
+                                    const float* __restrict__ x,
+                                    float* __restrict__ y, int32_t n_rows,
+                                    int32_t n_cols) {
+    const int32_t row = blockIdx.x;
+    if (row >= n_rows) return;
+
+    const int32_t nblk = n_cols / kIQ2XXSBlockElems;
+    const BlockIQ2XXS* rowp = w + static_cast<int64_t>(row) * nblk;
+
+    // 4 路 float 累加（原来是 double）。GA106 的 FP64 只有 FP32 的 1/64。
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int32_t bi = threadIdx.x; bi < nblk; bi += blockDim.x) {
+        const BlockIQ2XXS& blk = rowp[bi];
+        const float d = h2f(blk.d);
+        const float* xb = x + static_cast<int64_t>(bi) * kIQ2XXSBlockElems;
+        // d 之后的 64 字节就是 ggml 的 uint16_t qs[32]
+        const uint8_t* aux_bytes =
+            reinterpret_cast<const uint8_t*>(&blk) + sizeof(uint16_t);
+
+        // 32 组，每组 8 个权重
+        for (int32_t g = 0; g < 32; ++g) {
+            // 按 ggml dequantize_row_iq2_xxs：
+            //   每 8 字节一组（g >> 2 是组号，g & 3 是组内第 l 个 grid）
+            const int32_t ib32 = g >> 2;      // 0..7
+            const int32_t l = g & 3;          // 0..3
+            const uint8_t* aux8 = aux_bytes + ib32 * 8;
+            // 手工拼小端 32 位（nvcc 没有 __builtin_memcpy；
+            // 与下面 dequant kernel 的写法保持一致）
+            const uint32_t aux32_1 =
+                static_cast<uint32_t>(aux8[4]) |
+                (static_cast<uint32_t>(aux8[5]) << 8) |
+                (static_cast<uint32_t>(aux8[6]) << 16) |
+                (static_cast<uint32_t>(aux8[7]) << 24);
+            const float db =
+                d * (0.5f + static_cast<float>(aux32_1 >> 28)) * 0.25f;
+            const int32_t gi = aux8[l];
+            const uint8_t signs =
+                __ldg(&kSignsIQ2XSCuda[(aux32_1 >> (7 * l)) & 127u]);
+
+            const float* xg = xb + g * 8;
+            for (int32_t i = 0; i < 8; ++i) {
+                const float sgn = (signs & (1u << i)) ? -1.0f : 1.0f;
+                const float w =
+                    db * static_cast<float>(__ldg(&kIQ2XXSGridCuda[gi][i])) * sgn;
+                const float xv = xg[i];
+                switch (i & 3) {
+                    case 0: acc0 = fmaf(w, xv, acc0); break;
+                    case 1: acc1 = fmaf(w, xv, acc1); break;
+                    case 2: acc2 = fmaf(w, xv, acc2); break;
+                    default: acc3 = fmaf(w, xv, acc3); break;
+                }
+            }
+        }
+    }
+
+        const float acc = (acc0 + acc1) + (acc2 + acc3);
+
+    __shared__ float sdata[256];
+    sdata[threadIdx.x] = acc;
+    __syncthreads();
+    for (int32_t s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) sdata[threadIdx.x] += sdata[threadIdx.x + s];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) y[row] = sdata[0];
+}
+
+__global__ void dequant_iq2_xxs_kernel(const BlockIQ2XXS* __restrict__ src,
+                                       float* __restrict__ dst,
+                                       int32_t n_cols) {
+    const int32_t nblk = n_cols / kIQ2XXSBlockElems;
+    const int32_t bi = blockIdx.x;
+    if (bi >= nblk) return;
+    const BlockIQ2XXS& blk = src[bi];
+    const float d = h2f(blk.d);
+    float* y = dst + static_cast<int64_t>(bi) * kIQ2XXSBlockElems;
+
+    // d 之后的 64 字节就是 ggml 的 uint16_t qs[32]
+    const uint8_t* aux_bytes = reinterpret_cast<const uint8_t*>(&blk) + sizeof(uint16_t);
+
+    for (int32_t g = threadIdx.x; g < 32; g += blockDim.x) {
+        // 按 ggml dequantize_row_iq2_xxs
+        const int32_t ib32 = g >> 2;      // 0..7
+        const int32_t l = g & 3;          // 0..3
+        const uint8_t* aux8 = aux_bytes + ib32 * 8;
+        // 手工拼小端 32 位（nvcc 没有 __builtin_memcpy）
+        const uint32_t aux32_1 =
+            static_cast<uint32_t>(aux8[4]) |
+            (static_cast<uint32_t>(aux8[5]) << 8) |
+            (static_cast<uint32_t>(aux8[6]) << 16) |
+            (static_cast<uint32_t>(aux8[7]) << 24);
+        const float db = d * (0.5f + static_cast<float>(aux32_1 >> 28)) * 0.25f;
+        const int32_t gi = aux8[l];
+        const uint8_t signs = __ldg(&kSignsIQ2XSCuda[(aux32_1 >> (7 * l)) & 127u]);
+        for (int32_t i = 0; i < 8; ++i) {
+            const float sgn = (signs & (1u << i)) ? -1.0f : 1.0f;
+            y[g * 8 + i] = db * static_cast<float>(__ldg(&kIQ2XXSGridCuda[gi][i])) * sgn;
+        }
+    }
+}
+
+}  // namespace
+
+cudaError_t gemv_iq2_xxs(const BlockIQ2XXS* weights, const float* x, float* y,
+                         int32_t n_rows, int32_t n_cols, cudaStream_t stream) {
+    if (!weights || !x || !y || n_rows <= 0 || n_cols <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (n_cols % kIQ2XXSBlockElems != 0) return cudaErrorInvalidValue;
+    gemv_iq2_xxs_kernel<<<n_rows, 256, 0, stream>>>(weights, x, y, n_rows,
+                                                    n_cols);
+    return cudaGetLastError();
+}
+
+cudaError_t dequant_iq2_xxs_row(const BlockIQ2XXS* src, float* dst,
+                                int32_t n_cols, cudaStream_t stream) {
+    if (!src || !dst || n_cols % kIQ2XXSBlockElems != 0) {
+        return cudaErrorInvalidValue;
+    }
+    dequant_iq2_xxs_kernel<<<n_cols / kIQ2XXSBlockElems, 32, 0, stream>>>(src,
+                                                                         dst,
+                                                                         n_cols);
+    return cudaGetLastError();
+}
+
+}  // namespace cuda
+}  // namespace dsv41

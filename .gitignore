@@ -1,0 +1,44 @@
+# 构建产物
+build/
+out/
+*.obj
+*.exe
+*.lib
+*.pdb
+*.ilk
+*.exp
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+
+# 临时 / 日志
+*.log
+*.tmp
+*.bak
+*.orig
+*.rej
+
+# 模型权重（绝不入库）
+*.gguf
+*.safetensors
+*.bin
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# 凭据（绝不入库）
+.env
+*.pem
+*.key
+*.pfx
+credentials*
+
+# 编辑器 / 系统
+.vs/
+.vscode/
+*.user
+Thumbs.db
