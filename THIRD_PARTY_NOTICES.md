@@ -1,11 +1,20 @@
 # 第三方组件与归属声明
 
-本仓库以 **MIT 许可**发布（见 [LICENSE](LICENSE)）。
-以下是仓库中包含的第三方材料及其许可。
+**Copyright (C) 2026 bluesharklansha**
+
+本仓库以 **GNU Affero General Public License v3.0** 发布（`AGPL-3.0-only`，全文见 [LICENSE](LICENSE)）。
+
+> AGPL 第 13 条：如果修改后的程序通过网络向用户提供服务，必须向这些用户提供对应的源代码。
+> 因此本仓库的 WebUI 页脚带「源码」链接；**如果你部署了修改版，请替换该链接指向你自己的源码仓库。**
+
+以下是仓库中包含的第三方材料及其许可。它们各自的许可**不因本项目改用 AGPL 而改变**。
 
 ---
 
-## 1. llama.cpp / ggml — MIT
+## 1. llama.cpp / ggml — MIT（兼容 AGPL）
+
+> MIT 是宽松许可，允许再许可（sublicense）；把 MIT 代码并入 AGPL 项目是允许的，
+> 条件是保留原有版权与许可声明 —— 即下面这份 ggml 的 MIT 原文必须原样保留。
 
 **上游**：https://github.com/ggerganov/llama.cpp
 
@@ -69,7 +78,7 @@ GGUF 是 llama.cpp 项目定义的模型容器格式。本仓库只实现读取�
 已在 `.gitignore` 中排除。
 
 本引擎面向 DeepSeek-V4.1-Flash-1017 的若干量化版本，权重版权与许可
-由模型发布方决定，与本仓库的 MIT 许可无关。使用者需自行取得模型授权。
+由模型发布方决定，与本仓库的 AGPL 许可无关。使用者需自行取得模型授权。
 
 ---
 

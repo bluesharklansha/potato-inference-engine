@@ -94,6 +94,14 @@ textarea, input { font-family: inherit; }
 .sidebar-footer { margin-top: auto; display: flex; flex-direction: column; gap: 8px; }
 .muted { color: var(--muted); font-size: 11px; }
 
+/* AGPL v3 第 13 条：网络交互时必须提供获取源码的入口 */
+.license-note {
+  display: flex; gap: 6px; align-items: center;
+  font-size: 11px; color: var(--muted); opacity: .75;
+}
+.license-note a { color: var(--accent); text-decoration: none; }
+.license-note a:hover { text-decoration: underline; }
+
 button {
   background: var(--accent); color: #1a1a1a;
   border: none; border-radius: 6px;
