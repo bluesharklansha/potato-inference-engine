@@ -1,12 +1,15 @@
 // diag_cpu_prefetch.cpp -- 通用反量化路径的预取有效性 + 瓶颈判定
 //
 // 要回答两个问题：
-//   1. `prefetch_dist` 从 0 调到 32，吞吐有变化吗？
-//      -> 没变化 = 预取不是瓶颈（数据已经被硬件预取器拿进来了）
-//   2. 是算力瓶颈还是内存瓶颈？
-//      -> 用有效带宽对比 DDR 峰值。若有效带宽 << 峰值，就是算力瓶颈。
+//   1. `prefetch_dist` 从 0 调到 64，吞吐有变化吗？
+//   2. 是算力瓶颈还是内存瓶颈？（用有效带宽对比 DDR 理论值）
 //
-// 用真实 GGUF 的专家权重（IQ2_XS 等），不构造假数据。
+// ★ 关键：必须让工作集超过 L3（每路 45 MB），否则反复读同一块数据时
+//   它一直在缓存里，预取当然无效 —— 那等于「测了个假问题」。
+//   用 --cycle N 轮流读 N 个不同专家来强制走 RAM。
+//
+// 用法：
+//   diag_cpu_prefetch <shard...> [--tensor NAME] [--expert N] [--iters N] [--cycle N]
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -20,7 +23,7 @@
 #include "gguf_loader.hpp"
 #include "linear.hpp"
 
-using namespace dsv41;  // QuantWeight / weight_by_name / cpu_stream_matvec
+using namespace dsv41;
 
 using Clock = std::chrono::steady_clock;
 
@@ -48,6 +51,7 @@ int main(int argc, char** argv) {
     std::string tensor = "blk.9.ffn_gate_exps.weight";
     int32_t expert = 0;
     int32_t iters = 30;
+    int32_t cycle = 0;   // >0 时轮流读 cycle 个不同专家（工作集 > L3）
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -57,13 +61,16 @@ int main(int argc, char** argv) {
             expert = std::atoi(argv[++i]);
         } else if (a == "--iters" && i + 1 < argc) {
             iters = std::atoi(argv[++i]);
+        } else if (a == "--cycle" && i + 1 < argc) {
+            cycle = std::atoi(argv[++i]);
         } else if (a.rfind("--", 0) != 0) {
             shards.push_back(a);
         }
     }
     if (shards.empty()) {
         std::fprintf(stderr,
-                     "用法: %s <shard...> [--tensor NAME] [--expert N] [--iters N]\n",
+                     "用法: %s <shard...> [--tensor NAME] [--expert N] "
+                     "[--iters N] [--cycle N]\n",
                      argv[0]);
         return 2;
     }
@@ -93,7 +100,7 @@ int main(int argc, char** argv) {
     std::printf("=== diag_cpu_prefetch ===\n");
     std::printf("张量 %s  专家 %d\n", tensor.c_str(), expert);
     std::printf("形状 n_in=%d n_out=%d  type=%d\n", n_in, n_out, sub.type_id);
-    std::printf("总字节 %.2f MiB  行字节 %lld\n",
+    std::printf("单专家字节 %.2f MiB  行字节 %lld\n",
                 static_cast<double>(total_bytes) / 1048576.0,
                 static_cast<long long>(row_bytes));
 
@@ -101,31 +108,59 @@ int main(int argc, char** argv) {
     std::vector<float> y(static_cast<size_t>(n_out), 0.0f);
     std::vector<float> scratch(static_cast<size_t>(std::max(n_in, n_out)));
 
-    // 预热：把这批数据拉进页缓存
+    // 准备循环用的专家视图
+    std::vector<QuantWeight> views;
+    if (cycle > 1) {
+        views.reserve(static_cast<size_t>(cycle));
+        for (int32_t e = 0; e < cycle; ++e) {
+            QuantWeight v;
+            if (slice_one(w, e, 384, &v)) views.push_back(v);
+        }
+        if (views.empty()) {
+            std::fputs("--cycle 切分失败", stderr);
+            std::fputc(10, stderr);
+            return 1;
+        }
+        const double ws_mb = static_cast<double>(views.size()) *
+                             static_cast<double>(total_bytes) / 1048576.0;
+        std::printf("\n工作集: %zu 个专家 = %.0f MiB  (L3 每路 45 MB)\n",
+                    views.size(), ws_mb);
+        if (ws_mb < 45.0) {
+            std::puts("  注意: 工作集小于 L3，测的仍是缓存命中场景"
+                      " —— 请把 --cycle 调大");
+        }
+    } else {
+        std::puts("\n单专家模式: 数据会常驻 L3，测的是「缓存命中」场景");
+    }
+
+    // 预热页缓存
     for (int32_t i = 0; i < 3; ++i) {
         CpuStreamConfig c{};
         cpu_stream_matvec(sub, x.data(), y.data(), &scratch, c);
     }
 
-    std::printf("\n=== 不同预取距离（单线程）===\n");
-    std::printf("%8s %10s %12s\n", "dist", "ms", "GB/s");
+    std::printf("\n=== 不同预取距离（单线程，取 iters 次最小）===\n");
+    std::printf("%8s %12s %10s\n", "dist", "ms", "GB/s");
     double best = 1e30;
     int32_t best_d = -1;
-    for (int32_t d : {0, 2, 4, 8, 16, 32, 64}) {
+    const int32_t dists[] = {0, 2, 4, 8, 16, 32, 64};
+    for (int32_t di = 0; di < 7; ++di) {
+        const int32_t d = dists[di];
         CpuStreamConfig cfg{};
         cfg.prefetch_dist = d;
 
         double best_ms = 1e30;
         for (int32_t it = 0; it < iters; ++it) {
+            const QuantWeight& tw =
+                views.empty() ? sub : views[static_cast<size_t>(it) % views.size()];
             const auto t0 = Clock::now();
-            cpu_stream_matvec(sub, x.data(), y.data(), &scratch, cfg);
+            cpu_stream_matvec(tw, x.data(), y.data(), &scratch, cfg);
             const auto t1 = Clock::now();
-            best_ms = std::min(best_ms, ms_between(t0, t1));
+            const double msv = ms_between(t0, t1);
+            if (msv < best_ms) best_ms = msv;
         }
         const double gbs = static_cast<double>(total_bytes) / (best_ms * 1e6);
-        // 元素吞吐：本文件里 total_bytes/1.7bit ≈ 元素数，直接用字节数换成
-        // 「每毫秒处理多少 KiB」更直观，避免假精度
-        std::printf("%8d %10.3f %12.2f\n", d, best_ms, gbs);
+        std::printf("%8d %12.3f %10.2f\n", d, best_ms, gbs);
         if (best_ms < best) {
             best = best_ms;
             best_d = d;
@@ -137,8 +172,8 @@ int main(int argc, char** argv) {
     std::printf(
         "\n=== 瓶颈判定 ===\n"
         "  有效带宽 %.2f GB/s\n"
-        "  DDR4-2133 四通道单路理论 ≈ 68 GB/s（本机双路）\n"
-        "  若有效带宽远低于理论 -> **算力瓶颈**，预取/内存不是瓶颈\n",
+        "  DDR4-2133 四通道单路理论 ≈ 68 GB/s\n"
+        "  远低于理论 -> 算力瓶颈；接近理论 -> 带宽瓶颈\n",
         static_cast<double>(total_bytes) / (best * 1e6));
 
     return 0;
