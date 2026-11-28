@@ -26,6 +26,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -38,13 +39,28 @@
 #define DSV41_PAUSE() ((void)0)
 #endif
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace dsv41 {
 
 class CpuLanePool {
 public:
-    static CpuLanePool& instance() {
-        static CpuLanePool pool;
-        return pool;
+    /// 按 processor group（NUMA 节点）取池。
+    /// group < 0 或未启用绑核时统一用 0 号池（不绑核）。
+    static CpuLanePool& instance(int32_t group = 0) {
+        // 最多 4 个 group（Windows 每 64 逻辑核一个 group，本机 72 核 = 2 个）
+        static CpuLanePool pools[4];
+        const int32_t g = (group >= 0 && group < 4) ? group : 0;
+        pools[g].group_ = g;
+        return pools[g];
     }
 
     /// 把 [0, n) 分给池里的线程执行 job(i)，全部完成后返回。
@@ -100,8 +116,32 @@ private:
     void ensure_workers(size_t want) {
         const size_t need = want > 0 ? want - 1 : 0;
         while (ths_.size() < need) {
-            ths_.emplace_back([this] { worker(); });
+            const int32_t g = group_;
+            ths_.emplace_back([this, g] {
+                bind_current_thread(g);
+                worker();
+            });
         }
+    }
+
+    /// 把当前线程绑到第 g 个 processor group。
+    /// 失败就保持不绑（不致命）—— 绑核在这个引擎里曾经造成过
+    /// CUDA 驱动线程抢不到核的严重退化，所以只在显式启用时才用。
+    static void bind_current_thread(int32_t g) {
+#ifdef _WIN32
+        if (g < 0 || !cpu_bind_enabled()) return;
+        GROUP_AFFINITY ga{};
+        ga.Group = static_cast<WORD>(g);
+        ga.Mask = ~static_cast<KAFFINITY>(0);
+        SetThreadGroupAffinity(GetCurrentThread(), &ga, nullptr);
+#else
+        (void)g;
+#endif
+    }
+
+    static bool cpu_bind_enabled() {
+        static const bool on = (std::getenv("DSV41_CPU_BIND") != nullptr);
+        return on;
     }
 
     /// 自旋一段，看看有没有新活；返回 true 表示可以干活
@@ -151,6 +191,7 @@ private:
     std::atomic<uint64_t> gen_{0};
     std::atomic<bool> stop_{false};
     std::vector<std::thread> ths_;
+    int32_t group_ = 0;
 };
 
 }  // namespace dsv41

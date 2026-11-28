@@ -303,7 +303,7 @@ void par_matvec(const QuantWeight& w, const float* x, float* y,
     // 绑核默认关闭：实测 SetThreadGroupAffinity 会让 CUDA 驱动线程抢不到核
     // （shared 21 ms -> 8836 ms）。要试就设 DSV41_CPU_BIND=1。
     static const bool kBind = (std::getenv("DSV41_CPU_BIND") != nullptr);
-    CpuLanePool::instance().run(t_count, [&](int32_t t) {
+    CpuLanePool::instance(gi).run(t_count, [&](int32_t t) {
         if (kBind) bind_to_group(gi);
         const int64_t r0 = rows * t / t_count;
         const int64_t r1 = rows * (t + 1) / t_count;
