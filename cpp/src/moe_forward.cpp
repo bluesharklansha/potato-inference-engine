@@ -3,6 +3,7 @@
 // ============================================================================
 #include "cpu_stream.hpp"
 #include "moe_forward.hpp"
+#include "cpu_lane_pool.hpp"
 
 #include "simd.hpp"
 #include "gpu_weights.hpp"
@@ -252,6 +253,7 @@ inline void bind_to_group(int32_t gi) {
 ///
 /// gate / up / down 的每一行都是独立点积，所以按行切分不需要任何同步。
 /// 每个线程用自己的 scratch（cpu_stream_matvec 会写它，共享会导致竞态）。
+
 void par_matvec(const QuantWeight& w, const float* x, float* y,
                 int32_t n_threads, const CpuStreamConfig& cfg,
                 int32_t gi = -1) {
@@ -297,19 +299,16 @@ void par_matvec(const QuantWeight& w, const float* x, float* y,
         run_rows(0, rows);
         return;
     }
-    std::vector<std::thread> ths;
-    ths.reserve(static_cast<size_t>(t_count));
-    for (int32_t t = 0; t < t_count; ++t) {
+    // 用持久线程池，不再每专家 spawn。
+    // 绑核默认关闭：实测 SetThreadGroupAffinity 会让 CUDA 驱动线程抢不到核
+    // （shared 21 ms -> 8836 ms）。要试就设 DSV41_CPU_BIND=1。
+    static const bool kBind = (std::getenv("DSV41_CPU_BIND") != nullptr);
+    CpuLanePool::instance().run(t_count, [&](int32_t t) {
+        if (kBind) bind_to_group(gi);
         const int64_t r0 = rows * t / t_count;
         const int64_t r1 = rows * (t + 1) / t_count;
-        ths.emplace_back([&run_rows, r0, r1, gi]() {
-            bind_to_group(gi);
-            run_rows(r0, r1);
-        });
-    }
-    for (auto& th : ths) {
-        if (th.joinable()) th.join();
-    }
+        run_rows(r0, r1);
+    });
 }
 
 /// 多线程版单专家 FFN（gate -> swiglu -> down）。

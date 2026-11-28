@@ -731,3 +731,6 @@ endif()
 # --- diag_cpu_prefetch：通用反量化路径的预取有效性 + 瓶颈判定 ---
 add_executable(diag_cpu_prefetch tools/diag_cpu_prefetch.cpp)
 target_link_libraries(diag_cpu_prefetch PRIVATE dsv41_core)
+
+add_executable(test_cpu_pool tools/test_cpu_pool.cpp)
+target_link_libraries(test_cpu_pool PRIVATE dsv41_core)
