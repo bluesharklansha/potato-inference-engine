@@ -146,6 +146,39 @@ bool cpu_stream_matvec(const QuantWeight& w, const float* x, float* y,
         // 失败则落到通用路径
     }
 
+    // IQ2_XS / IQ2_S / IQ3_XXS / IQ2_XXS 也走专用融合 kernel。
+    //
+    // 这四种加起来是本模型**全部** 120 个专家张量（16: 76 个、17: 27 个、
+    // 22: 16 个、18: 1 个），原本全落通用路径（每块 dequant 到 buf 再读回，
+    // 实测 2304x5120 要 22~25 ms）。融合后同样不落中间缓冲。
+    if (cfg.use_avx2) {
+        bool fused = false;
+        switch (w.type_id) {
+            case 17:
+                fused = iq2xs_matvec_fused(w, x, y, cfg.prefetch_dist);
+                break;
+            case 22:
+                fused = iq2s_matvec_fused(w, x, y, cfg.prefetch_dist);
+                break;
+            case 18:
+                fused = iq3xxs_matvec_fused(w, x, y, cfg.prefetch_dist);
+                break;
+            case 16:
+                fused = iq2xxs_matvec_fused(w, x, y, cfg.prefetch_dist);
+                break;
+            default:
+                break;
+        }
+        if (fused) {
+            auto& st = cpu_stream_stats();
+            st.bytes_read += w.total_bytes();
+            st.ms += ms_since(t0);
+            ++st.experts;
+            return true;
+        }
+        // 失败则落到通用路径
+    }
+
     const int32_t n_in = static_cast<int32_t>(w.n_in);
     const int32_t n_out = static_cast<int32_t>(w.n_out);
     const int32_t be = cs_block_elems(w.type_id);

@@ -84,6 +84,23 @@ bool cpu_stream_matvec(const QuantWeight& w, const float* x, float* y,
 bool iq1s_matvec_fused(const QuantWeight& w, const float* x, float* y,
                        int32_t prefetch_blocks = 8);
 
+/// IQ2_XS（类型 17）/ IQ2_S（22）/ IQ3_XXS（18）/ IQ2_XXS（16）的融合 GEMV
+///
+/// 与 iq1s_matvec_fused 同形：逐块解码，解出 8 个权重立刻 FMA 进累加器，
+/// 不落 256 float 的中间 buf。数值与 matvec_quant 的 AVX2 路径**逐位一致**
+/// （同样的 2 路累加器配对 + 同样的反量化求值顺序），实测相对 L2 误差 = 0。
+///
+/// 任何一步不满足（类型不符、n_in 不是 256 的倍数、未编译 AVX2）
+/// 都返回 false，由 cpu_stream_matvec 落到通用路径。
+bool iq2xs_matvec_fused(const QuantWeight& w, const float* x, float* y,
+                        int32_t prefetch_blocks = 8);
+bool iq2s_matvec_fused(const QuantWeight& w, const float* x, float* y,
+                       int32_t prefetch_blocks = 8);
+bool iq3xxs_matvec_fused(const QuantWeight& w, const float* x, float* y,
+                         int32_t prefetch_blocks = 8);
+bool iq2xxs_matvec_fused(const QuantWeight& w, const float* x, float* y,
+                         int32_t prefetch_blocks = 8);
+
 /// 统计信息
 struct CpuStreamStats {
     int64_t experts = 0;

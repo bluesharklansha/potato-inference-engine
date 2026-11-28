@@ -26,10 +26,22 @@ int main(int argc, char** argv) {
 
     std::vector<std::string> shards;
     int32_t probe_dim = 5120;
+    int32_t layer = 0;
+    int32_t reps = 3;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--dim" && i + 1 < argc) {
             probe_dim = std::atoi(argv[++i]);
+        } else if (a == "--layer" && i + 1 < argc) {
+            // 本模型是混合量化：blk.0 全 IQ2_XXS(16)，
+            // IQ2_XS(17) 在 blk.9/12/23...，IQ2_S(22) 在 blk.8/10/17...，
+            // IQ3_XXS(18) 只有 blk.23.ffn_down_exps。
+            layer = std::atoi(argv[++i]);
+        } else if (a == "--reps" && i + 1 < argc) {
+            // 本机有后台负载（Resilio / vmware / QQ），单次测量波动可达 ±30%，
+            // 取 reps 次里的 min 才稳。
+            reps = std::atoi(argv[++i]);
+            if (reps < 1) reps = 1;
         } else {
             shards.push_back(a);
         }
@@ -43,11 +55,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 取第 3 层的一个专家做样本
+    // 取指定层的一个专家做样本（默认 blk.0，用 --layer 换成别的层）
     const char* names[] = {"ffn_gate_exps.weight", "ffn_up_exps.weight",
                            "ffn_down_exps.weight"};
     for (const char* nm : names) {
-        const std::string full = std::string("blk.0.") + nm;
+        const std::string full =
+            std::string("blk.") + std::to_string(layer) + "." + nm;
         const dsv41::TensorRef* t = loader.find(full);
         if (!t) {
             std::printf("%s 不存在\n", full.c_str());
@@ -83,7 +96,7 @@ int main(int argc, char** argv) {
 
         double ref_ms = 1e30;
         bool ok1 = false;
-        for (int32_t r = 0; r < 3; ++r) {
+        for (int32_t r = 0; r < reps; ++r) {
             auto t0 = Clock::now();
             ok1 = dsv41::matvec_quant(wc, x.data(), y_ref.data(), &scratch);
             const double ms = ms_since(t0);
@@ -95,7 +108,7 @@ int main(int argc, char** argv) {
         std::vector<float> scratch2;
         double new_ms = 1e30;
         bool ok2 = false;
-        for (int32_t r = 0; r < 3; ++r) {
+        for (int32_t r = 0; r < reps; ++r) {
             auto t0 = Clock::now();
             ok2 = dsv41::cpu_stream_matvec(w, x.data(), y_new.data(),
                                            &scratch2, cfg);

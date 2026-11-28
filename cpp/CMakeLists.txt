@@ -160,6 +160,7 @@ add_library(dsv41_core STATIC
   src/expert_stream.cpp
   src/expert_cache.cpp
   src/cpu_stream_iq1s.cpp
+  src/cpu_stream_iq2.cpp
     src/cpu_stream.cpp
     src/expert_planner.cpp
     src/expert_heat.cpp
