@@ -772,9 +772,12 @@ bool ExpertStream::forward_batch(const QuantWeight& gate,
         std::getenv("DSV41_NO_POOL_PIPE") == nullptr &&
         ([&](){ static int _d=0; if(_d<2){ std::fprintf(stderr,
              "[ESPATH] layer=%d 走【池预取流水线】n=%d\n", layer_, n); ++_d; } return true; })() &&
-        (gate.type_id == 19 || gate.type_id == 16) &&
-        (up.type_id == 19 || up.type_id == 16) &&
-        (down.type_id == 19 || down.type_id == 16)) {
+        // 用 type_ok() 而不是硬编码 19/16。
+        // 原来只认 IQ1_S(19) / IQ2_XXS(16)，但 type_ok() 早就接受
+        // 17(IQ2_XS) / 22(IQ2_S) / 18(IQ3_XXS)。这套 GSQ 权重里 44/120 个
+        // 专家张量是 17/22/18 -> 含这些类型的层直接掉回串行路径
+        // （实测串行 16.5 ms/专家 = 0.53 GB/s，流水线只要 ~4 ms/专家）。
+        type_ok(gate.type_id) && type_ok(up.type_id) && type_ok(down.type_id)) {
         struct PPState {
             cudaStream_t copy = nullptr;
             cudaEvent_t ev_load[2] = {nullptr, nullptr};
@@ -926,9 +929,12 @@ bool ExpertStream::forward_batch(const QuantWeight& gate,
         ([&](){ static int _d=0; if(_d<2){ std::fprintf(stderr,
              "[ESPATH] layer=%d 走【槽双缓冲流水线】n=%d resident=%d\n",
              layer_, n, (int)(resident_ != nullptr)); ++_d; } return true; })() &&
-        (gate.type_id == 19 || gate.type_id == 16) &&
-        (up.type_id == 19 || up.type_id == 16) &&
-        (down.type_id == 19 || down.type_id == 16)) {
+        // 用 type_ok() 而不是硬编码 19/16。
+        // 原来只认 IQ1_S(19) / IQ2_XXS(16)，但 type_ok() 早就接受
+        // 17(IQ2_XS) / 22(IQ2_S) / 18(IQ3_XXS)。这套 GSQ 权重里 44/120 个
+        // 专家张量是 17/22/18 -> 含这些类型的层直接掉回串行路径
+        // （实测串行 16.5 ms/专家 = 0.53 GB/s，流水线只要 ~4 ms/专家）。
+        type_ok(gate.type_id) && type_ok(up.type_id) && type_ok(down.type_id)) {
         struct PipeState {
             void* slot[2] = {nullptr, nullptr};
             int64_t cap = 0;
