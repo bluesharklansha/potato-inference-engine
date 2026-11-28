@@ -313,17 +313,19 @@ void par_matvec(const QuantWeight& w, const float* x, float* y,
 
 /// 多线程版单专家 FFN（gate -> swiglu -> down）。
 bool cpu_expert_mt(const ExpertWeights& e, const MoeParams& p, const float* x,
-                   float* out, int32_t n_threads) {
+                   float* out, int32_t n_threads, int32_t force_group = -1) {
     static const CpuStreamConfig kCfg{};
     if (!e.valid() || x == nullptr || out == nullptr) return false;
 
     // 每个专家整体落到一个 socket（按调用轮转），组内再按行切。
     // 这样该专家的 8.70 MiB 只在一个 L3 里被读，能跨 token 复用。
     static std::atomic<int32_t> g_rr{0};
-    int32_t gi = -1;
-    const SocketTopo& topo = socket_topo();
-    if (topo.groups > 1) {
-        gi = g_rr.fetch_add(1, std::memory_order_relaxed) % topo.groups;
+    int32_t gi = force_group;
+    if (gi < 0) {
+        const SocketTopo& topo = socket_topo();
+        if (topo.groups > 1) {
+            gi = g_rr.fetch_add(1, std::memory_order_relaxed) % topo.groups;
+        }
     }
 
     std::vector<float> hg(static_cast<size_t>(p.inter_dim), 0.0f);
@@ -983,7 +985,14 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
         // 至少给 GPU 留 1 个专家
         const bool use_cpu_lane = (kCpuExperts > 0) && (kCpuThreads > 1) &&
                                   (kCpuExperts < p.n_used);
-        const int32_t n_lanes = n_streams + (use_cpu_lane ? 1 : 0);
+        // CPU lane 每个 processor group 一条（本机 72 逻辑核 = 2 个 group）
+        // 目的：两个 socket 真正并行，且每个专家的行只在一个 socket 的池里算
+        const int32_t n_cpu_lanes = [&] {
+            if (!use_cpu_lane) return 0;
+            const int32_t g = socket_topo().groups;
+            return (g > 1) ? g : 1;
+        }();
+        const int32_t n_lanes = n_streams + n_cpu_lanes;
         // 给 GPU 的专家数（剩下的给 CPU lane）
         const int32_t n_gpu_used = p.n_used - (use_cpu_lane ? kCpuExperts : 0);
 
@@ -1095,9 +1104,12 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
         // 用 cpu_expert_mt（自带 hg/hu 缓冲）而不是 expert_forward ——
         // 后者要用共享的 MoeWorkspace（gate_out/up_out/act/stream_scratch），
         // 多线程会竞态。
-        if (use_cpu_lane) {
-            ths.emplace_back([&, kCpuThreads]() {
-                auto& lane = lanes[static_cast<size_t>(n_streams)];
+        for (int32_t ci = 0; ci < n_cpu_lanes; ++ci) {
+            ths.emplace_back([&, kCpuThreads, ci]() {
+                // 每条 CPU lane 固定一个 processor group（ci），
+                // 该 lane 领到的专家的所有行都在这个 socket 的池里算
+                auto& lane = lanes[static_cast<size_t>(n_streams + ci)];
+                const int32_t gi_cpu = ci;
                 ExpertWeights ew;
                 std::vector<float> tmp(static_cast<size_t>(p.dim), 0.0f);
                 const auto _tc0 = std::chrono::steady_clock::now();
@@ -1121,7 +1133,7 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                         lane.err = "slice_expert 失败";
                         return;
                     }
-                    if (!cpu_expert_mt(ew, p, x, tmp.data(), kCpuThreads)) {
+                    if (!cpu_expert_mt(ew, p, x, tmp.data(), kCpuThreads, gi_cpu)) {
                         lane.ok = false;
                         lane.err = "cpu_expert_mt 失败";
                         return;
@@ -1137,11 +1149,10 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                     if (k < 6) {
                         std::fprintf(stderr,
                                      "[CPULANE] layer=%d 专家=%zu 线程=%d "
-                                     "自身耗时 %.2f ms（每专家 %.2f ms）\n",
+                                     "自身耗时 %.2f ms，领了 %d 批\n",
                                      ws->last_layer,
                                      static_cast<size_t>(kPullCpu), kCpuThreads,
-                                     _ms,
-                                     _ms / static_cast<double>(lane.eids.size()));
+                                     _ms, cpu_batches);
                     }
                 }
             });
