@@ -727,3 +727,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../webui")
             "$<TARGET_FILE_DIR:pie_server>/webui"
     COMMENT "复制 WebUI 到输出目录")
 endif()
+
+# --- diag_cpu_prefetch：通用反量化路径的预取有效性 + 瓶颈判定 ---
+add_executable(diag_cpu_prefetch tools/diag_cpu_prefetch.cpp)
+target_link_libraries(diag_cpu_prefetch PRIVATE dsv41_core)

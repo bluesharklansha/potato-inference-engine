@@ -259,9 +259,42 @@ void par_matvec(const QuantWeight& w, const float* x, float* y,
     const int64_t rb = w.row_bytes();
     int32_t t_count = n_threads;
     if (t_count > rows) t_count = static_cast<int32_t>(rows);
-    if (t_count <= 1 || rows <= 0) {
+    // 用 matvec_quant 而不是 cpu_stream_matvec。
+    //
+    // 依据（diag_cpu_stream 实测，同一张量 blk.0.ffn_gate_exps 2304x5120 IQ2_XXS）：
+    //     matvec_quant       24.84 ms
+    //     cpu_stream_matvec  35.45 ms      <- 慢 1.43 倍
+    //   数值一致（L2 1.4e-06，0/2304 元素超 1e-4）。
+    //
+    // 而预取距离（_mm_prefetch）实测**完全无效**（diag_cpu_prefetch：dist 0→64 耗时
+    // 都在 37~39 ms，±2%），有效带宽仅 0.09 GB/s vs DDR4 单路理论 68 GB/s ——
+    // 这条路径是**算力瓶颈**，优化方向只能是换更快的解码 kernel，不是内存预取。
+    // 两条 CPU 路径可选：
+    //   cpu_stream_matvec（默认）—— 通用「反量化到 buf 再点积」
+    //   matvec_quant（DSV41_CPU_USE_MQ=1）—— linear.cpp 里那条
+    //
+    // bench 上 matvec_quant 快 1.43 倍（24.84 vs 35.45 ms，同一张量），
+    // 但端到端不完全一致：
+    //     experts: 线程8  2003 -> 3343（变差）
+    //              线程18 5090 -> 2918（变好）
+    //              线程36 4153 -> 4314（不变）
+    // 所以默认沿用原路径，避免回归。
+    static const bool kUseMq = (std::getenv("DSV41_CPU_USE_MQ") != nullptr);
+    auto run_rows = [&w, &x, y, rb](int64_t r0, int64_t r1) {
+        QuantWeight sub = w;
+        sub.data = w.data + r0 * rb;
+        sub.n_out = r1 - r0;
         std::vector<float> scratch;
-        cpu_stream_matvec(w, x, y, &scratch, cfg);
+        if (kUseMq) {
+            matvec_quant(sub, x, y + r0, &scratch);
+        } else {
+            static const CpuStreamConfig kCfg{};
+            cpu_stream_matvec(sub, x, y + r0, &scratch, kCfg);
+        }
+    };
+
+    if (t_count <= 1 || rows <= 0) {
+        run_rows(0, rows);
         return;
     }
     std::vector<std::thread> ths;
@@ -269,13 +302,9 @@ void par_matvec(const QuantWeight& w, const float* x, float* y,
     for (int32_t t = 0; t < t_count; ++t) {
         const int64_t r0 = rows * t / t_count;
         const int64_t r1 = rows * (t + 1) / t_count;
-        ths.emplace_back([&w, &x, y, r0, r1, rb, &cfg, gi]() {
+        ths.emplace_back([&run_rows, r0, r1, gi]() {
             bind_to_group(gi);
-            QuantWeight sub = w;
-            sub.data = w.data + r0 * rb;
-            sub.n_out = r1 - r0;
-            std::vector<float> scratch;
-            cpu_stream_matvec(sub, x, y + r0, &scratch, cfg);
+            run_rows(r0, r1);
         });
     }
     for (auto& th : ths) {
