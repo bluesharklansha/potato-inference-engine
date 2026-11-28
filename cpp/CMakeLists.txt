@@ -261,6 +261,10 @@ add_executable(diag_partial tools/diag_partial.cpp)
 target_link_libraries(diag_partial PRIVATE dsv41_core)
 # ---------------------------------------------------------------------------
 # 诊断工具：不属于产品，只用于性能与正确性验证
+# ---------------------------------------------------------------------------
+add_executable(diag_gpu_compare tools/diag_gpu_compare.cpp)
+target_link_libraries(diag_gpu_compare PRIVATE dsv41_core)
+
 add_executable(diag_matvec_speed tools/diag_matvec_speed.cpp)
 target_link_libraries(diag_matvec_speed PRIVATE dsv41_core)
 
@@ -283,6 +287,9 @@ target_link_libraries(diag_all_layers PRIVATE dsv41_core)
 
 add_executable(dsv41_iq2_test tools/test_iq2_gpu.cpp)
 target_link_libraries(dsv41_iq2_test PRIVATE dsv41_core)
+
+add_executable(diag_tiering tools/diag_tiering.cpp)
+target_link_libraries(diag_tiering PRIVATE dsv41_core)
 
 add_executable(dsv41_engram_real_test tools/test_engram_real.cpp)
 target_link_libraries(dsv41_engram_real_test PRIVATE dsv41_core)
@@ -327,6 +334,9 @@ target_link_libraries(diag_token_text PRIVATE dsv41_core)
 
 add_executable(diag_attn_sink tools/diag_attn_sink.cpp)
 target_link_libraries(diag_attn_sink PRIVATE dsv41_core)
+
+add_executable(diag_numa tools/diag_numa.cpp)
+target_link_libraries(diag_numa PRIVATE dsv41_cuda)
 
 add_executable(diag_iq1s_dump tools/diag_iq1s_dump.cpp)
 target_link_libraries(diag_iq1s_dump PRIVATE dsv41_core)
@@ -409,6 +419,9 @@ target_link_libraries(diag_gemv_bench PRIVATE dsv41_core)
 add_executable(dsv41_q6kstrat_test tools/test_q6k_strategy.cu)
 target_link_libraries(dsv41_q6kstrat_test PRIVATE dsv41_core)
 
+add_executable(diag_pcie tools/diag_pcie.cpp)
+target_link_libraries(diag_pcie PRIVATE dsv41_core)
+
 add_executable(diag_expert_parts tools/diag_expert_parts.cpp)
 target_link_libraries(diag_expert_parts PRIVATE dsv41_core)
 
@@ -417,6 +430,9 @@ target_link_libraries(diag_matvec_overhead PRIVATE dsv41_core)
 
 add_executable(diag_shared_expert tools/diag_shared_expert.cpp)
 target_link_libraries(diag_shared_expert PRIVATE dsv41_core)
+
+add_executable(diag_contention tools/diag_contention.cpp)
+target_link_libraries(diag_contention PRIVATE dsv41_core)
 
 add_executable(dsv41_dual_test tools/test_dual_unit.cpp)
 target_link_libraries(dsv41_dual_test PRIVATE dsv41_core)
@@ -430,14 +446,48 @@ target_link_libraries(dsv41_heatfill_test PRIVATE dsv41_core)
 add_executable(diag_attn_parts tools/diag_attn_parts.cpp)
 target_link_libraries(diag_attn_parts PRIVATE dsv41_core)
 
+add_executable(diag_tensorcore tools/diag_tensorcore.cu)
+set_target_properties(diag_tensorcore PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+target_link_libraries(diag_tensorcore PRIVATE dsv41_core)
+
+add_executable(diag_tc2 tools/diag_tc2.cu)
+target_link_libraries(diag_tc2 PRIVATE dsv41_core)
+
 add_executable(diag_determinism tools/diag_determinism.cpp)
 target_link_libraries(diag_determinism PRIVATE dsv41_core)
+
+add_executable(diag_dual_pcie tools/diag_dual_pcie.cu)
+target_link_libraries(diag_dual_pcie PRIVATE dsv41_core)
+
+add_executable(diag_multi_dev tools/diag_multi_dev.cu)
+target_link_libraries(diag_multi_dev PRIVATE dsv41_core)
+
+add_executable(diag_tc_gemv tools/diag_tc_gemv.cu)
+target_link_libraries(diag_tc_gemv PRIVATE dsv41_core)
+
+add_executable(diag_h2d_pinned tools/diag_h2d_pinned.cu)
+target_link_libraries(diag_h2d_pinned PRIVATE dsv41_cuda)
+
+add_executable(diag_h2d_small tools/diag_h2d_small.cu)
+target_link_libraries(diag_h2d_small PRIVATE dsv41_core)
 
 add_executable(dsv41_st_test tools/test_safetensors.cpp)
 target_link_libraries(dsv41_st_test PRIVATE dsv41_core)
 
 add_executable(dsv41_dsmeta_test tools/test_dspark_meta.cpp)
 target_link_libraries(dsv41_dsmeta_test PRIVATE dsv41_core)
+
+add_executable(diag_clock_mode tools/diag_clock_mode.cu)
+target_link_libraries(diag_clock_mode PRIVATE dsv41_core)
+
+add_executable(diag_clock_memcpy tools/diag_clock_memcpy.cu)
+target_link_libraries(diag_clock_memcpy PRIVATE dsv41_core)
+
+add_executable(diag_clock_malloc tools/diag_clock_malloc.cu)
+target_link_libraries(diag_clock_malloc PRIVATE dsv41_core)
+
+add_executable(diag_clock_highmem tools/diag_clock_highmem.cu)
+target_link_libraries(diag_clock_highmem PRIVATE dsv41_core)
 
 add_executable(dsv41_q6k_mr_test tools/test_q6k_multirow.cu)
 target_link_libraries(dsv41_q6k_mr_test PRIVATE dsv41_cuda)
@@ -471,6 +521,8 @@ endif()
 
 # ===========================================================================
 # 诊断基准（2026-11-22 追加，只追加 target，不改动已有目标）
+#
+# diag_expert_h2d     : 专家权重 H2D 传输效率。直接从 mmap 的 GGUF 文件页里
 #                       拷 2.25/2.88 MiB 到显存，报实测 GB/s 与占 PCIe 峰值百分比；
 #                       并对照 pinned 堆 / 未 pin 堆 / 一次大拷贝 vs 拆 24 份。
 #                       支持 --cold（跳过预热，测页冷）与 --win MiB（预热窗口）。
@@ -492,6 +544,9 @@ endif()
 # diag_iq1s_smoke     : IQ1_S GEMV 冒烟（全合成显存，不依赖 GGUF）。
 # ===========================================================================
 if(DSV41_WITH_CUDA)
+  add_executable(diag_expert_h2d tools/diag_expert_h2d.cpp)
+  target_link_libraries(diag_expert_h2d PRIVATE CUDA::cudart)
+
   add_executable(diag_moe_struct tools/diag_moe_struct.cpp)
   target_link_libraries(diag_moe_struct PRIVATE CUDA::cudart)
 
@@ -546,4 +601,29 @@ add_executable(diag_q5k_check tools/diag_q5k_check.cpp)
 target_link_libraries(diag_q5k_check PRIVATE dsv41_core)
 if(DSV41_WITH_CUDA)
   target_link_libraries(diag_q5k_check PRIVATE dsv41_cuda)
+endif()
+
+# ============================================================================
+# pie_server —— OpenAI 兼容服务 + WebUI（使用脚手架，不是测试脚手架）
+# ============================================================================
+add_executable(pie_server
+  tools/pie_server.cpp
+  src/server/json_value.cpp
+  src/server/http_server.cpp
+  src/server/pie_service.cpp
+  src/server/openai_routes.cpp)
+target_link_libraries(pie_server PRIVATE dsv41_core dsv41_cuda)
+
+if(WIN32)
+  target_link_libraries(pie_server PRIVATE ws2_32)
+endif()
+
+# 把 WebUI 复制到可执行文件旁边，这样直接运行就能用。
+# 目录不存在时（例如只镜像了 cpp/ 的构建目录）跳过，不让构建失败。
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../webui")
+  add_custom_command(TARGET pie_server POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/../webui"
+            "$<TARGET_FILE_DIR:pie_server>/webui"
+    COMMENT "复制 WebUI 到输出目录")
 endif()

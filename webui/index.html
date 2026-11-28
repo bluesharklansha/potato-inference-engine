@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Potato Inference Engine · 土豆推理引擎</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="app">
+
+  <aside id="sidebar">
+    <div class="brand">
+      <span class="logo">🥔</span>
+      <div>
+        <h1>PIE</h1>
+        <p>Potato Inference Engine</p>
+      </div>
+    </div>
+
+    <div class="status-line">
+      <span id="dot" class="dot"></span>
+      <span id="status-text">连接中…</span>
+    </div>
+
+    <details open>
+      <summary>采样参数</summary>
+      <label class="row">
+        <span>temperature</span>
+        <input type="range" id="temperature" min="0" max="2" step="0.05" value="0.7">
+        <output id="temperature-v">0.70</output>
+      </label>
+      <label class="row">
+        <span>top_p</span>
+        <input type="range" id="top_p" min="0.05" max="1" step="0.05" value="0.9">
+        <output id="top_p-v">0.90</output>
+      </label>
+      <label class="row">
+        <span>top_k</span>
+        <input type="number" id="top_k" min="0" max="200" step="1" value="0">
+      </label>
+      <label class="row">
+        <span>重复惩罚</span>
+        <input type="range" id="repetition_penalty" min="1" max="1.5" step="0.01" value="1.1">
+        <output id="repetition_penalty-v">1.10</output>
+      </label>
+      <label class="row">
+        <span>max_tokens</span>
+        <input type="number" id="max_tokens" min="1" max="4096" step="1" value="256">
+      </label>
+      <label class="row">
+        <span>seed</span>
+        <input type="number" id="seed" min="0" max="4294967295" step="1" value="0" placeholder="0=随机">
+      </label>
+    </details>
+
+    <details open>
+      <summary>系统提示</summary>
+      <textarea id="system" rows="3" placeholder="（可留空）"></textarea>
+    </details>
+
+    <details>
+      <summary>生成选项</summary>
+      <label class="row check">
+        <input type="checkbox" id="stream" checked>
+        <span>流式输出 (SSE)</span>
+      </label>
+      <label class="row">
+        <span>停止词</span>
+        <input type="text" id="stop" placeholder="逗号分隔，可留空">
+      </label>
+    </details>
+
+    <div class="sidebar-footer">
+      <button id="clear" class="ghost">清空对话</button>
+      <div id="model-info" class="muted"></div>
+    </div>
+  </aside>
+
+  <main id="main">
+    <div id="messages"></div>
+
+    <form id="composer">
+      <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+      <button id="send" type="submit">发送</button>
+      <button id="stop-gen" type="button" class="ghost" hidden>停止</button>
+    </form>
+  </main>
+
+</div>
+<script src="/app.js"></script>
+</body>
+</html>
