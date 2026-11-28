@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 
 namespace dsv41 {
 namespace server {
@@ -87,6 +88,48 @@ bool PieService::load(const std::vector<std::string>& shards, int32_t max_seq,
     }
     if (const char* zm = std::getenv("DSV41_ZONE_M")) {
         p.resident_zone_m = std::atoi(zm);
+    }
+
+    // ------------------------------------------------------------------
+    // 存储层次报告
+    //
+    // 引擎的专家权重是 mmap 的，所以「从第几层读」由**文件放在哪里**决定：
+    //   L4 本地 SSD  / L5 GGUF 文件 / L6 网络路径（UNC、SMB、HTTP 挂载）
+    // L1 = VRAM（常驻池）、L2 = RAM（OS 页面缓存）由引擎自己管。
+    //
+    // 内存不足时不需要任何开关：OS 会把用过的专家页淘汰，
+    // 下次 miss 时从下面这个层重新读 —— 慢，但不会崩。
+    // ------------------------------------------------------------------
+    {
+        int64_t total_bytes = 0;
+        int32_t n_net = 0;
+        std::fprintf(stderr, "[TIER] 存储层次报告：\n");
+        for (const auto& shard : shards) {
+            const bool is_net = shard.rfind("\\\\", 0) == 0 ||
+                                shard.rfind("//", 0) == 0 ||
+                                shard.find("://") != std::string::npos;
+            if (is_net) ++n_net;
+            // 用 std::filesystem 取文件大小。
+            // 不能用 fseek+ftell：Windows 上 long 是 32 位，
+            // 36 GiB 的分片会溢出成负数（实测打印出 -0.00 GiB）。
+            int64_t sz = 0;
+            {
+                std::error_code ec;
+                const auto n = std::filesystem::file_size(shard, ec);
+                if (!ec) sz = static_cast<int64_t>(n);
+            }
+            total_bytes += sz;
+            std::fprintf(stderr, "[TIER]   %-6s %7.2f GiB  %s\n",
+                         is_net ? "L6网络" : "L4磁盘",
+                         static_cast<double>(sz) / 1073741824.0,
+                         shard.c_str());
+        }
+        std::fprintf(stderr,
+                     "[TIER]   合计 %.2f GiB（%d 个网络路径）\n"
+                     "[TIER]   模型以 mmap 打开：专家权重按需读取，"
+                     "L1=VRAM 常驻池，L2=OS 页面缓存，\n"
+                     "[TIER]   缓存不足时自动回落到上面标注的层，性能下降但不中断\n",
+                     static_cast<double>(total_bytes) / 1073741824.0, n_net);
     }
 
     if (p.gpu_devices.empty()) {

@@ -16,7 +16,107 @@ endif()
 
 # 构建开关必须在使用前定义（dsv41_core 依赖它决定是否启用 GPU 分支）
 option(DSV41_WITH_CUDA "构建 CUDA 后端" ON)
-set(DSV41_CUDA_ARCH "75" CACHE STRING "CUDA 架构（sm_XX 的 XX 部分）")
+# ---------------------------------------------------------------------------
+# CUDA 架构
+#
+# 优先级：
+#   1. -DDSV41_CUDA_ARCH="61;75"   显式指定（分号分隔，可同时支持多代卡）
+#   2. nvidia-smi 探测本机所有 GPU 的 compute_cap，去重后用
+#   3. 都失败 -> "61;75"（Pascal + Turing，覆盖面最广）
+#
+# 支持的架构范围：sm_60 ~ sm_90。
+#   代码里**没有** sm_80+ 才有的特性（无 cp.async / __nv_bfloat16 / cluster），
+#   也**没有** Tensor Core（无 wmma / mma_sync），**没有** __dp4a，
+#   所以 sm_60（P100）、sm_61（GTX 10xx）都能编译运行。
+#   注意：消费级 Pascal 的 FP16 只有 1/64 速率，但引擎的 kernel 不做 FP16 算术
+#   （只有一处 __half2float 转换），所以不受影响。
+# ---------------------------------------------------------------------------
+set(DSV41_CUDA_ARCH "" CACHE STRING
+    "CUDA 架构列表（分号分隔的 sm_XX 的 XX 部分，如 \"61;75\"）；留空则自动探测")
+
+if(DSV41_CUDA_ARCH STREQUAL "")
+  # 尝试用 nvidia-smi 探测（找不到就静默跳过，不报错）
+  execute_process(
+    COMMAND nvidia-smi --query-gpu=compute_cap --format=csv,noheader
+    OUTPUT_VARIABLE _pie_caps
+    ERROR_QUIET
+    RESULT_VARIABLE _pie_smi_rc
+    TIMEOUT 5)
+
+  if(_pie_smi_rc EQUAL 0 AND _pie_caps)
+    string(REGEX MATCHALL "[0-9]+\.[0-9]+" _pie_cap_list "${_pie_caps}")
+    set(_pie_archs "")
+    foreach(_cap IN LISTS _pie_cap_list)
+      string(REPLACE "." "" _arch "${_cap}")
+      list(APPEND _pie_archs "${_arch}")
+    endforeach()
+    if(_pie_archs)
+      list(REMOVE_DUPLICATES _pie_archs)
+      list(SORT _pie_archs)
+      set(DSV41_CUDA_ARCH "${_pie_archs}")
+      message(STATUS "PIE: 探测到 GPU compute_cap -> CUDA 架构 ${DSV41_CUDA_ARCH}")
+    endif()
+  endif()
+
+  if(DSV41_CUDA_ARCH STREQUAL "")
+    set(DSV41_CUDA_ARCH "61;75")
+    message(STATUS "PIE: 未探测到 GPU，CUDA 架构回退为 ${DSV41_CUDA_ARCH}（Pascal + Turing）")
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# 检查请求的架构是否被当前 nvcc 支持
+#
+# CUDA 13.0 起移除了 Maxwell / Pascal / Volta：nvcc 只认 75 及以上。
+# 引擎代码本身兼容 Pascal（无 sm_80 特性、无 Tensor Core、无 __dp4a），
+# 所以「支持 Pascal」= 用 CUDA 12.8 或更早的工具链构建。
+# ---------------------------------------------------------------------------
+if(DSV41_WITH_CUDA)
+  execute_process(
+    COMMAND nvcc --list-gpu-arch
+    OUTPUT_VARIABLE _pie_list
+    ERROR_QUIET
+    RESULT_VARIABLE _pie_list_rc)
+
+  if(_pie_list_rc EQUAL 0 AND _pie_list)
+    set(_pie_supported "")
+    string(REGEX MATCHALL "compute_[0-9]+" _pie_items "${_pie_list}")
+    foreach(_it IN LISTS _pie_items)
+      string(REPLACE "compute_" "" _num "${_it}")
+      list(APPEND _pie_supported "${_num}")
+    endforeach()
+
+    set(_pie_keep "")
+    set(_pie_dropped "")
+    foreach(_a IN LISTS DSV41_CUDA_ARCH)
+      if(_a IN_LIST _pie_supported)
+        list(APPEND _pie_keep "${_a}")
+      else()
+        list(APPEND _pie_dropped "${_a}")
+      endif()
+    endforeach()
+
+    if(_pie_dropped)
+      string(REPLACE ";" " " _pie_dropped_str "${_pie_dropped}")
+      string(REPLACE ";" " " _pie_sup_str "${_pie_supported}")
+      message(WARNING
+        "PIE: 当前 CUDA 不支持架构 [${_pie_dropped_str}]，已从列表移除。\n"
+        "      本机 nvcc 支持：[${_pie_sup_str}]\n"
+        "      若目标是 Pascal（GTX 10xx / P100，sm_60/61/62）或 Maxwell/Volta，\n"
+        "      CUDA 13.x 已移除这些架构 —— 请改用 CUDA 12.8 或更早的工具链构建：\n"
+        "        cmake -B build -DDSV41_CUDA_ARCH=61 -DCMAKE_CUDA_COMPILER=<CUDA12.8>/bin/nvcc")
+    endif()
+
+    if(NOT _pie_keep)
+      message(FATAL_ERROR
+        "PIE: 所有请求的架构都不被当前 CUDA 支持（请求 [${DSV41_CUDA_ARCH}]）。\n"
+        "      请安装 CUDA 12.8 或更早版本，或用 -DDSV41_CUDA_ARCH 指定受支持的架构。")
+    endif()
+    set(DSV41_CUDA_ARCH "${_pie_keep}")
+  endif()
+endif()
+
+message(STATUS "PIE: CUDA_ARCHITECTURES = ${DSV41_CUDA_ARCH}")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

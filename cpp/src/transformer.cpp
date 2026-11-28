@@ -635,7 +635,9 @@ bool Transformer::load(const GgufLoader& loader, const ModelParams& p,
             std::fprintf(stderr,
                          "[POOL] dev=%d free=%lld MiB slots=%lld%s\n",
                          dev, (long long)(fr >> 20), (long long)slots,
-                         slots < 16 ? "  (too few, skipped)" : "");
+                         slots < 16
+                             ? "  (显存不足，跳过该卡的常驻池；本卡专家将走 L2/磁盘或 CPU)"
+                             : "");
             auto pool = std::make_unique<ExpertResidentPool>();
             std::string rerr;
             if (pool->init(rc, &rerr)) {
@@ -877,7 +879,22 @@ bool Transformer::load(const GgufLoader& loader, const ModelParams& p,
                                  ? p.engram_cache_bytes
                                  : (avail_phys - reserve);
             if (budget > table_bytes) budget = table_bytes;
-            if (budget < (64LL << 20)) budget = 64LL << 20;   // 至少 64 MiB
+
+            // 内存不够时：**不缓存 Engram**，让它每次直接读存储层
+            // （第 3/4/5/6 层：Optane / SSD / GGUF 文件 / 网络路径）。
+            //
+            // 不能把 budget 设成 0 —— attach(…, 0) 的语义是「不限」，
+            // 会照 103 GiB 整表 buffer_.assign() 直接失败。
+            // 所以给 1 MiB：能装约 7000 行，实际上等于不缓存，
+            // 而每次查表都会落到 mmap 页上（再由 OS 决定是内存还是磁盘）。
+            constexpr int64_t kNoCacheBytes = 1LL << 20;      // 1 MiB
+            constexpr int64_t kMinUseful = 256LL << 20;       // 低于 256 MiB 就没意义
+            bool engram_no_cache = false;
+            if (budget < kMinUseful) {
+                budget = kNoCacheBytes;
+                engram_no_cache = true;
+            }
+            if (budget < kNoCacheBytes) budget = kNoCacheBytes;
             std::fprintf(stderr,
                          "[ENGRAM] 预算：可用 %.1f GiB − 预留 %.1f GiB = %.1f GiB"
                          "（表 %.1f GiB，占比 %.1f%%）\n",
@@ -885,6 +902,12 @@ bool Transformer::load(const GgufLoader& loader, const ModelParams& p,
                          budget / 1073741824.0, table_bytes / 1073741824.0,
                          100.0 * static_cast<double>(budget) /
                              static_cast<double>(table_bytes));
+            if (engram_no_cache) {
+                std::fprintf(stderr,
+                             "[ENGRAM] 内存不足 -> Engram 不做缓存（预算 %lld MiB），"
+                             "每次查表直接读存储层（Optane/SSD/GGUF/网络）\n",
+                             (long long)(budget >> 20));
+            }
             std::string _asub;
             const bool ok_attach = engram_cache_.attach(base, rows, budget, &_asub);
             if (!ok_attach) {
