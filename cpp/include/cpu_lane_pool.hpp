@@ -1,13 +1,19 @@
 #pragma once
 
-// CPU lane 的持久线程池
+// CPU lane 的持久线程池 —— 先自旋、再停泊
 //
 // 为什么需要：原来 cpu_expert_mt 每算一个专家就 spawn N 个线程再 join。
-// 一层 2 个专家 x 3 个张量 = 6 次 par_matvec，每次 spawn 8 个线程 ->
-// 一层 48 次线程创建，一个 token 1920 次。每次 create+join 约 30~60 us，
-// 光这一项就是 60~115 ms/token，而且会打断 CUDA 的提交节奏。
+// 一层 2 专家 x 3 张量 = 6 次 par_matvec，每次 spawn 8 个线程 ->
+// 一层 48 次线程创建，一个 token 1920 次。
 //
-// 现在进程内只创建一次，之后每次只用条件变量唤醒，单次开销 ~2 us。
+// 为什么不是「纯停泊」的池（第一版写了，实测更慢）：
+//   每个专家要 3 次 run()（gate / up / down），每次 notify_all 唤醒 7 个
+//   停泊线程，其中 6 个发现没活又睡回去。一个 token 40 层 x 3 = 120 次
+//   唤醒风暴，每次唤醒 ~50 us -> 单专家从 8.35 ms 掉到 14.1 ms。
+//   而单个任务只有 1~2 ms，**自旋等待比唤醒便宜**。
+//
+// 所以：worker 先自旋 spin_ 次（约 20~60 us，用 _mm_pause 让出超线程），
+// 找不到活再退回条件变量真停泊。长空闲时不会烧 CPU。
 //
 // 正确性要点（第一版在这里写错过）：
 //   * 任务数是 n，工作线程只有 n-1 个 -> **调用方自己也必须领任务**，
@@ -15,13 +21,22 @@
 //   * 工作线程在**持锁时**读取 job_/next_ 并取走任务，执行任务期间放锁；
 //     这样调用方把 job_ 置空时（只会在 remaining_==0 之后）不可能有
 //     线程还握着已销毁的 job 指针。
+//   * 用 atomic 的 gen_ 做自旋检查，避免自旋时反复抢互斥量。
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
+
+#if defined(_MSC_VER) || defined(__x86_64__)
+#include <immintrin.h>
+#define DSV41_PAUSE() _mm_pause()
+#else
+#define DSV41_PAUSE() ((void)0)
+#endif
 
 namespace dsv41 {
 
@@ -45,7 +60,7 @@ public:
         n_ = n;
         next_ = 0;
         remaining_ = n;
-        ++gen_;
+        gen_.fetch_add(1, std::memory_order_release);
         cv_.notify_all();
 
         // 调用方自己也领任务
@@ -71,8 +86,8 @@ private:
     ~CpuLanePool() {
         {
             std::lock_guard<std::mutex> lk(mu_);
-            stop_ = true;
-            ++gen_;
+            stop_.store(true, std::memory_order_release);
+            gen_.fetch_add(1, std::memory_order_release);
             cv_.notify_all();
         }
         for (auto& t : ths_) {
@@ -89,13 +104,31 @@ private:
         }
     }
 
+    /// 自旋一段，看看有没有新活；返回 true 表示可以干活
+    bool spin_wait(uint64_t seen) {
+        constexpr int32_t kSpin = 40000;   // 约 20~60 us
+        for (int32_t i = 0; i < kSpin; ++i) {
+            if (gen_.load(std::memory_order_acquire) != seen) return true;
+            if (stop_.load(std::memory_order_relaxed)) return true;
+            DSV41_PAUSE();
+        }
+        return false;
+    }
+
     void worker() {
-        uint64_t seen = 0;
+        uint64_t seen = gen_.load(std::memory_order_acquire);
         for (;;) {
+            // 先自旋，找不到活再真停泊
+            if (!spin_wait(seen)) {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] {
+                    return gen_.load(std::memory_order_acquire) != seen ||
+                           stop_.load(std::memory_order_relaxed);
+                });
+            }
+            if (stop_.load(std::memory_order_relaxed)) return;
             std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [&] { return gen_ != seen || stop_; });
-            if (stop_) return;
-            seen = gen_;
+            seen = gen_.load(std::memory_order_acquire);
             for (;;) {
                 if (job_ == nullptr || next_ >= n_) break;
                 const int32_t i = next_++;
@@ -115,8 +148,8 @@ private:
     int32_t n_ = 0;
     int32_t next_ = 0;
     int32_t remaining_ = 0;
-    uint64_t gen_ = 0;
-    bool stop_ = false;
+    std::atomic<uint64_t> gen_{0};
+    std::atomic<bool> stop_{false};
     std::vector<std::thread> ths_;
 };
 

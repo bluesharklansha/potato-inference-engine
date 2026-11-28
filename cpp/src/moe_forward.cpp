@@ -1115,6 +1115,7 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                 if (lane.eids.empty()) return;
                 ExpertWeights ew;
                 std::vector<float> tmp(static_cast<size_t>(p.dim), 0.0f);
+                const auto _tc0 = std::chrono::steady_clock::now();
                 for (size_t j = 0; j < lane.eids.size(); ++j) {
                     if (!slice_expert(w, lane.eids[j], &ew)) {
                         lane.ok = false;
@@ -1127,6 +1128,20 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                         return;
                     }
                     axpy_f32(lane.out.data(), tmp.data(), lane.wws[j], p.dim);
+                }
+                const double _ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - _tc0).count();
+                {
+                    static std::atomic<int> _n{0};
+                    const int k = _n.fetch_add(1);
+                    if (k < 6) {
+                        std::fprintf(stderr,
+                                     "[CPULANE] layer=%d 专家=%zu 线程=%d "
+                                     "自身耗时 %.2f ms（每专家 %.2f ms）\n",
+                                     ws->last_layer, lane.eids.size(),
+                                     kCpuThreads, _ms,
+                                     _ms / static_cast<double>(lane.eids.size()));
+                    }
                 }
             });
         }
