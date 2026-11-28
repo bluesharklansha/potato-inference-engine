@@ -959,21 +959,22 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
             std::string err;
         };
         // 第三个 lane = CPU。只有 DSV41_CPU_EXPERTS>0 且 CPU_THREADS>1 才启用。
-        // 默认关闭。融合 kernel 之后 CPU 单专家 1.4~1.7 ms（单测）确实便宜了，
-        // 但作为**并发的第三条腿**仍然是负优化：它的 8 个线程会抢 route 阶段的核。
+        // 默认给 CPU 2 个专家（配合动态认领）。
         //
-        // 实测（同一构建，同一页面状态，逐项关掉的对照）：
-        //     CPU lane 开   1.54 s / 1.52 s   experts 965 / 823   route 52.2 / 44.4
-        //     CPU lane 关   1.30 s            experts 750           route 37.9
-        // route 从 37.9 涨到 44~52 ms 就是铁证 —— 它抢的是路由阶段的核。
+        // 历史教训：**静态**分配下 CPU lane 是负优化（1.30 -> 1.54 s，
+        // 因为被钉成关键路径，route 37.9 -> 44~52 ms）。但改成动态认领后
+        // 它只在真正有空时才拿活，同一个 CPU lane 就变成正收益了。
         //
-        // 注意：之前「6 次交替平均 1.437 vs 1.713」的结论不可靠 ——
-        // 那次 R1 是关掉更快(1.50 vs 1.37)，只靠 R2/R3 的极端值(2.03/1.74)把平均拉过去。
-        // 波动比效应大时不能据此改默认值。
-        // 要用就显式 DSV41_CPU_EXPERTS=N：DSV41_CPU_EXPERTS=2 DSV41_CPU_THREADS=8
+        // 实测（同一构建、同一页面状态，--gen 12）：
+        //     PULL_GPU=6  CPU 关           2.12 s   experts 1190
+        //     PULL_GPU=2  CPU 关           1.73 s   experts  937
+        //     PULL_GPU=1  CPU 关           1.46 s   experts  901
+        //     PULL_GPU=2  CPU 领1/上限2    1.02 s   experts  592   <- 最好
+        //
+        // 所以默认：CPU 2 专家 / 8 线程 / 每次领 1 个，GPU 每次领 2 个。
         const int32_t kCpuExperts = [] {
             const char* v = std::getenv("DSV41_CPU_EXPERTS");
-            return v != nullptr ? std::atoi(v) : 0;
+            return v != nullptr ? std::atoi(v) : 2;
         }();
         const int32_t kCpuThreads = [] {
             const char* v = std::getenv("DSV41_CPU_THREADS");
@@ -993,71 +994,30 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                 static_cast<size_t>(p.dim), 0.0f);
         }
 
-        // 分 lane：默认 1:1 交替（与旧行为一致），
-        // DSV41_LANE_SPLIT=4:2 可按权重比例分。
+        // ---- 动态分工：共享任务队列 ----
         //
-        // 为什么需要：卡0 是 x16（实测 5.4~5.7 GB/s）、卡1 是 x8（2.7~3.0），
-        // 比例约 1.87。交替 3:3 会让慢卡成为瓶颈、快卡空等 —— 纯流式时
-        // 卡1 每层要搬 22 MB / 3.0 GB/s = 7.4 ms，40 层就是 296 ms。
-        {
-            std::vector<int32_t> lane_w(static_cast<size_t>(n_streams), 1);
-            // 双卡默认 4:2（实测优于 3:3 和 6:0）。
-            //
-            // diag_moe_bench 实测（固定 6 专家、页全热）：
-            //   卡0 x16 纯流式 1.536 ms/专家、池命中 0.193 ms/专家
-            //   卡1 x8  纯流式 4.699 ms/专家（3.06 倍慢）、池命中同样是 0.193
-            // 按「74% 命中」均摊：卡0 0.542、卡1 1.365 -> 最优 w0/w1 = 2.52
-            // 端到端 best experts：3:3 = 579.7  4:2 = 433.1  5:1 = 381.3  6:0 = 498.9
-            // 端到端 best 总耗时：4:2 = 0.90 s（最稳），5:1 = 0.97，6:0 = 1.81
-            // 所以取 4:2。
-            if (n_streams == 2) {
-                lane_w[0] = 4;
-                lane_w[1] = 2;
-            }
-            if (const char* sp = std::getenv("DSV41_LANE_SPLIT")) {
-                const char* q = sp;
-                for (int32_t i = 0; i < n_streams && *q != '\0'; ++i) {
-                    const int32_t w = std::atoi(q);
-                    if (w >= 0) lane_w[static_cast<size_t>(i)] = w;
-                    while (*q != '\0' && *q != ':') ++q;
-                    if (*q == ':') ++q;
-                }
-            }
-            int64_t tot = 0;
-            for (int32_t w : lane_w) tot += w;
-            if (tot <= 0) tot = n_streams;
-
-            // 按权重把 n_gpu_used 个专家分给各 GPU lane，
-            // 末尾 kCpuExperts 个归 CPU lane（owner 值 = n_streams）。
-            std::vector<int32_t> owner;
-            owner.reserve(static_cast<size_t>(p.n_used));
-            for (int32_t i = 0; i < n_streams; ++i) {
-                const int32_t cnt = static_cast<int32_t>(
-                    (static_cast<int64_t>(lane_w[static_cast<size_t>(i)]) *
-                         n_gpu_used +
-                     tot / 2) /
-                    tot);
-                for (int32_t c = 0; c < cnt; ++c) {
-                    owner.push_back(i);
-                }
-            }
-            while (static_cast<int32_t>(owner.size()) < n_gpu_used) {
-                owner.push_back(0);
-            }
-            owner.resize(static_cast<size_t>(n_gpu_used));
-            if (use_cpu_lane) {
-                for (int32_t c = 0; c < kCpuExperts; ++c) {
-                    owner.push_back(n_streams);
-                }
-            }
-
-            for (int32_t k = 0; k < p.n_used; ++k) {
-                const size_t li =
-                    static_cast<size_t>(owner[static_cast<size_t>(k)]);
-                lanes[li].eids.push_back(r.experts[static_cast<size_t>(k)]);
-                lanes[li].wws.push_back(r.weights[static_cast<size_t>(k)]);
-            }
-        }
+        // 原来是静态 owner[]：按 4:2 权重把专家固定分给各 lane，CPU 固定拿末尾 N 个。
+        // 问题是某一层如果 GPU 那条 lane 慢，CPU 算完就空等；反之 CPU 那 2 个
+        // 就成了关键路径（实测 1.30 -> 1.54 s，route 37.9 -> 44~52 ms）。
+        //
+        // 改成：所有 lane 从同一个原子计数器领任务，谁先回头谁多拿。
+        //   GPU lane pull 大小 = DSV41_PULL_GPU（默认 2，>=2 才有批量，
+        //     因为 forward_batch 是一次入队+层末一次同步，逐个算会退化）
+        //   CPU lane pull 大小 = DSV41_PULL_CPU（默认 1，随时可退）
+        std::atomic<int32_t> next_expert{0};
+        const int32_t kPullGpu = [] {
+            const char* v = std::getenv("DSV41_PULL_GPU");
+            const int32_t n = v != nullptr ? std::atoi(v) : 2;
+            return n > 0 ? n : 2;
+        }();
+        const int32_t kPullCpu = [] {
+            const char* v = std::getenv("DSV41_PULL_CPU");
+            const int32_t n = v != nullptr ? std::atoi(v) : 1;
+            return n > 0 ? n : 1;
+        }();
+        // CPU lane 最多能拿多少（0 = 只能由 GPU 算）
+        const int32_t kCpuCap = use_cpu_lane ? kCpuExperts : 0;
+        std::atomic<int32_t> cpu_taken{0};
 
         if (use_cpu_lane) {
             static int dbg_cpu = 0;
@@ -1081,21 +1041,35 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                 lanes[static_cast<size_t>(i)].err = "lane 的 ExpertStream 未就绪";
                 continue;
             }
-            ths.emplace_back([&, i, es]() {
+            ths.emplace_back([&, i, es, kPullGpu]() {
                 auto& lane = lanes[static_cast<size_t>(i)];
-                if (lane.eids.empty()) return;
                 es->set_layer(ws->last_layer);
                 std::string e;
-                // ★ 一次 forward_batch：
-                //   - 全部工作入队到该 lane 自己的流，层末只同步一次
+                lane.eids.clear();
+                lane.wws.clear();
+                // ★ pull 循环：每轮领 kPullGpu 个专家，一次 forward_batch
+                //   - 入队到该 lane 自己的流，每轮只同步一次
                 //   - 内部做双缓冲预取，H2D 与计算重叠
-                //   - 内部按路由权重累加到 lane.out（不是每专家一份）
-                const bool bret = es->forward_batch(
-                    w.gate_exps, w.up_exps, w.down_exps,
-                    lane.eids.data(), lane.wws.data(),
-                    static_cast<int32_t>(lane.eids.size()), x,
-                    lane.out.data(), p.dim, p.inter_dim,
-                    p.swiglu_limit, 384, &e);
+                //   - 内部按路由权重累加到 lane.out
+                bool bret = true;
+                while (true) {
+                    lane.eids.clear();
+                    lane.wws.clear();
+                    while (static_cast<int32_t>(lane.eids.size()) < kPullGpu) {
+                        const int32_t k = next_expert.fetch_add(1);
+                        if (k >= p.n_used) break;
+                        lane.eids.push_back(r.experts[static_cast<size_t>(k)]);
+                        lane.wws.push_back(r.weights[static_cast<size_t>(k)]);
+                    }
+                    if (lane.eids.empty()) break;
+                    bret = es->forward_batch(
+                        w.gate_exps, w.up_exps, w.down_exps,
+                        lane.eids.data(), lane.wws.data(),
+                        static_cast<int32_t>(lane.eids.size()), x,
+                        lane.out.data(), p.dim, p.inter_dim,
+                        p.swiglu_limit, 384, &e);
+                    if (!bret) break;
+                }
                 {
                     static int dbg = 0;
                     if (dbg < 8) {
@@ -1124,10 +1098,23 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
         if (use_cpu_lane) {
             ths.emplace_back([&, kCpuThreads]() {
                 auto& lane = lanes[static_cast<size_t>(n_streams)];
-                if (lane.eids.empty()) return;
                 ExpertWeights ew;
                 std::vector<float> tmp(static_cast<size_t>(p.dim), 0.0f);
                 const auto _tc0 = std::chrono::steady_clock::now();
+                int32_t cpu_batches = 0;
+                // pull 循环：一次领 kPullCpu 个，受 kCpuCap 限制
+                for (;;) {
+                    lane.eids.clear();
+                    lane.wws.clear();
+                    while (static_cast<int32_t>(lane.eids.size()) < kPullCpu) {
+                        const int32_t k = next_expert.fetch_add(1);
+                        if (k >= p.n_used) break;
+                        if (cpu_taken.fetch_add(1) >= kCpuCap) break;   // 到上限就收手
+                        lane.eids.push_back(r.experts[static_cast<size_t>(k)]);
+                        lane.wws.push_back(r.weights[static_cast<size_t>(k)]);
+                    }
+                    if (lane.eids.empty()) break;
+                    cpu_batches += 1;
                 for (size_t j = 0; j < lane.eids.size(); ++j) {
                     if (!slice_expert(w, lane.eids[j], &ew)) {
                         lane.ok = false;
@@ -1141,6 +1128,7 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                     }
                     axpy_f32(lane.out.data(), tmp.data(), lane.wws[j], p.dim);
                 }
+                }
                 const double _ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - _tc0).count();
                 {
@@ -1150,8 +1138,9 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                         std::fprintf(stderr,
                                      "[CPULANE] layer=%d 专家=%zu 线程=%d "
                                      "自身耗时 %.2f ms（每专家 %.2f ms）\n",
-                                     ws->last_layer, lane.eids.size(),
-                                     kCpuThreads, _ms,
+                                     ws->last_layer,
+                                     static_cast<size_t>(kPullCpu), kCpuThreads,
+                                     _ms,
                                      _ms / static_cast<double>(lane.eids.size()));
                     }
                 }
