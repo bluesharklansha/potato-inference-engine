@@ -959,12 +959,21 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
             std::string err;
         };
         // 第三个 lane = CPU。只有 DSV41_CPU_EXPERTS>0 且 CPU_THREADS>1 才启用。
-        // 默认给 CPU 2 个专家（实测 0.98 s/token vs baseline 1.72~1.96 s）。
-        // 融合 kernel 之后 CPU 单专家 1.4~4.4 ms，和 GPU 的 0.54 ms 只差 3~8 倍，
-        // 已经值得当第三条腿。设 DSV41_CPU_EXPERTS=0 可关。
+        // 默认关闭。融合 kernel 之后 CPU 单专家 1.4~1.7 ms（单测）确实便宜了，
+        // 但作为**并发的第三条腿**仍然是负优化：它的 8 个线程会抢 route 阶段的核。
+        //
+        // 实测（同一构建，同一页面状态，逐项关掉的对照）：
+        //     CPU lane 开   1.54 s / 1.52 s   experts 965 / 823   route 52.2 / 44.4
+        //     CPU lane 关   1.30 s            experts 750           route 37.9
+        // route 从 37.9 涨到 44~52 ms 就是铁证 —— 它抢的是路由阶段的核。
+        //
+        // 注意：之前「6 次交替平均 1.437 vs 1.713」的结论不可靠 ——
+        // 那次 R1 是关掉更快(1.50 vs 1.37)，只靠 R2/R3 的极端值(2.03/1.74)把平均拉过去。
+        // 波动比效应大时不能据此改默认值。
+        // 要用就显式 DSV41_CPU_EXPERTS=N：DSV41_CPU_EXPERTS=2 DSV41_CPU_THREADS=8
         const int32_t kCpuExperts = [] {
             const char* v = std::getenv("DSV41_CPU_EXPERTS");
-            return v != nullptr ? std::atoi(v) : 2;
+            return v != nullptr ? std::atoi(v) : 0;
         }();
         const int32_t kCpuThreads = [] {
             const char* v = std::getenv("DSV41_CPU_THREADS");
