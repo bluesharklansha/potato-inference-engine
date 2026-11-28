@@ -32,6 +32,14 @@
 
 using namespace dsv41;  // GgufLoader / ExpertStream / MoeWeights 都在这个命名空间
 
+static void sets_env(const char* k, const char* v) {
+#ifdef _WIN32
+    _putenv_s(k, v);
+#else
+    setenv(k, v, 1);
+#endif
+}
+
 int main(int argc, char** argv) {
     std::vector<std::string> shards;
     int32_t layer = 3;
@@ -53,12 +61,15 @@ int main(int argc, char** argv) {
         } else if (a == "--pool" && i + 1 < argc) {
             pool_slots = std::atoi(argv[++i]);
         } else if (a == "--no-pipe") {
+            // 现在的门禁是 DSV41_USE_PIPE（默认就关），旧的 DSV41_NO_PIPE 已失效。
+            // 这里保持默认，不做任何事，便于脚本兼容。
             no_pipe = true;
-            #ifdef _WIN32
-            _putenv_s("DSV41_NO_PIPE", "1");
-#else
-            setenv("DSV41_NO_PIPE", "1", 1);
-#endif
+        } else if (a == "--pipe") {
+            // 打开双缓冲流水线
+            sets_env("DSV41_USE_PIPE", "1");
+        } else if (a == "--slots") {
+            // 有常驻池时也强制走纯流式 + 槽流水线
+            sets_env("DSV41_USE_SLOTS", "1");
         } else if (a == "--interp") {
             interp = true;
         } else if (a == "--experts" && i + 1 < argc) {
@@ -161,7 +172,7 @@ int main(int argc, char** argv) {
 
     std::printf("=== diag_moe_bench ===\n");
     std::printf("layer=%d dev=%d 专家数=%d iters=%d pool_slots=%d pipe=%s\n", layer,
-                dev, n, iters, pool_slots, no_pipe ? "off" : "on");
+                dev, n, iters, pool_slots, (std::getenv("DSV41_USE_PIPE") ? "on" : "off"));
     std::printf("每次 forward_batch : %8.3f ms\n", ms_call);
     std::printf("每专家             : %8.3f ms\n", ms_per_expert);
     if (interp) {

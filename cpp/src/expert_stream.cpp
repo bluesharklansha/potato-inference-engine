@@ -767,9 +767,9 @@ bool ExpertStream::forward_batch(const QuantWeight& gate,
     // （实测 shared 从 18 ms 变 1411 ms，整 token 12.29 s）。
     //
     // 要真正让池的 miss 和计算重叠，必须**按调用点**指定流，而不是改池的
-    // 全局状态。DSV41_POOL_PIPE=1 可以打开现在这个不安全的版本做实验。
+    // 全局状态。默认开启；DSV41_NO_POOL_PIPE=1 可关。
     if (resident_ != nullptr && layer_ >= 0 && n > 1 &&
-        std::getenv("DSV41_POOL_PIPE") != nullptr &&
+        std::getenv("DSV41_NO_POOL_PIPE") == nullptr &&
         ([&](){ static int _d=0; if(_d<2){ std::fprintf(stderr,
              "[ESPATH] layer=%d 走【池预取流水线】n=%d\n", layer_, n); ++_d; } return true; })() &&
         (gate.type_id == 19 || gate.type_id == 16) &&
@@ -922,7 +922,7 @@ bool ExpertStream::forward_batch(const QuantWeight& gate,
     //
     // DSV41_USE_PIPE=1 可以打开做实验。
     if ((resident_ == nullptr || force_slots) &&
-        std::getenv("DSV41_USE_PIPE") != nullptr && n > 1 &&
+        std::getenv("DSV41_NO_PIPE") == nullptr && n > 1 &&
         ([&](){ static int _d=0; if(_d<2){ std::fprintf(stderr,
              "[ESPATH] layer=%d 走【槽双缓冲流水线】n=%d resident=%d\n",
              layer_, n, (int)(resident_ != nullptr)); ++_d; } return true; })() &&
