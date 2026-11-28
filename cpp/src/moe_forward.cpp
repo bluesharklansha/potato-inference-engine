@@ -959,13 +959,16 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
             std::string err;
         };
         // 第三个 lane = CPU。只有 DSV41_CPU_EXPERTS>0 且 CPU_THREADS>1 才启用。
+        // 默认给 CPU 2 个专家（实测 0.98 s/token vs baseline 1.72~1.96 s）。
+        // 融合 kernel 之后 CPU 单专家 1.4~4.4 ms，和 GPU 的 0.54 ms 只差 3~8 倍，
+        // 已经值得当第三条腿。设 DSV41_CPU_EXPERTS=0 可关。
         const int32_t kCpuExperts = [] {
             const char* v = std::getenv("DSV41_CPU_EXPERTS");
-            return v != nullptr ? std::atoi(v) : 0;
+            return v != nullptr ? std::atoi(v) : 2;
         }();
         const int32_t kCpuThreads = [] {
             const char* v = std::getenv("DSV41_CPU_THREADS");
-            return v != nullptr ? std::atoi(v) : 0;
+            return v != nullptr ? std::atoi(v) : 8;
         }();
         // 至少给 GPU 留 1 个专家
         const bool use_cpu_lane = (kCpuExperts > 0) && (kCpuThreads > 1) &&
