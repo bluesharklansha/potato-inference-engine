@@ -52,11 +52,16 @@ cmd /c "cd /d $tmp && call `"D:\VS\BuildTools\VC\Auxiliary\Build\vcvars64.bat`" 
 [prefetch budget]
 [prefetch adaptive]
 [kv policy]
+[layout]
+[variable placement]
 
-=== 109 passed, 0 failed ===
+=== 150 passed, 0 failed ===
 ```
 
-覆盖：放置容量约束、GPU 优先、L2/NUMA 内存不重复计、预取预算与门限、预取自适应门限、KV 分段。
+覆盖：放置容量约束、GPU 优先、L2/NUMA 内存不重复计、预取预算与门限、预取自适应门限、KV 分段、专家布局与变量放置。
+
+> 测试个数会随代码增长。**以实际输出的最后一行 `=== N passed, 0 failed ===` 为准**；
+> 判定失败的唯一标准是 `failed` 不为 0 或进程非零退出，不要把上面的数字当断言。
 
 ## 可行性验证
 
@@ -111,10 +116,36 @@ cmd /c "cd /d $tmp && call `"D:\VS\BuildTools\VC\Auxiliary\Build\vcvars64.bat`" 
 
 ## CUDA 后端
 
-`CMakeLists.txt` 里 `DSV41_WITH_CUDA=OFF`（默认）。`src/cuda/*.cu` **尚未编写**，只是登记。开启方式：
+**`DSV41_WITH_CUDA` 默认是 `ON`**（`option(DSV41_WITH_CUDA ... ON)`）。
+`cpp/src/cuda/` 下有 **10 个 `.cu`**，全部参与构建：
 
-```powershell
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DDSV41_WITH_CUDA=ON
+```
+expert_mover.cu  expert_pipeline.cu  gemv_f32.cu  gemv_iq2.cu  gemv_iq2xs.cu
+gemv_q6k_multi.cu  gemv_q8.cu  gemv_qk.cu  iq1s.cu  moe_kernels.cu
 ```
 
-需要先把 CUDA 加入 PATH 或在 CMake 里指定 `CUDAToolkit_ROOT`。
+需要 CUDA Toolkit（`nvcc` 在 PATH 上，或指定 `CUDAToolkit_ROOT`）。架构默认由
+`nvidia-smi --query-gpu=compute_cap` 自动探测，也可显式指定：
+
+```powershell
+# 自动探测（推荐）
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+# 显式：一个二进制同时支持 Pascal + Turing（需要 CUDA 12.8 或更早）
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DDSV41_CUDA_ARCH="61;75"
+```
+
+架构支持性、CUDA 13 移除 Pascal 的细节见 [COMPATIBILITY.md](COMPATIBILITY.md)。
+
+### 纯 CPU 构建（`-DDSV41_WITH_CUDA=OFF`）
+
+**目前不可用**，不是「需要你验证」而是已确认的缺口：
+
+```powershell
+cmake -B build -G Ninja -DDSV41_WITH_CUDA=OFF    # 配置能过
+cmake --build build                              # 编译失败
+```
+
+原因：`cpp/include/cuda/*.cuh`（9 个）无条件 `#include <cuda_runtime.h>`，而
+`expert_stream.cpp` / `gpu_weights.cpp` 会包含它们。详见 COMPATIBILITY.md
+「已知不支持 / 未验证」表。

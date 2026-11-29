@@ -1,8 +1,28 @@
 # DSV41 引擎 —— 编译环境安装清单
 
-> 目标：让 `<repo>\cpp` 的代码能被编译验证。
-> 当前机器状态：无任何 C++ 编译器、无 CUDA Toolkit，只有一个 `cmake.exe`。
-> 本清单按顺序执行即可，全程约 40–60 分钟（含下载）。
+> ## ⚠️ 历史文档（2026-10 的一次性装机记录，**不再维护**）
+>
+> 这份清单是当初给**一台什么都没有的机器**从零装工具链时写的。里面的
+> 「本机现状」「预期输出」「路径」都已过期，**不要照着排错**。以
+> [BUILD.md](BUILD.md) 和 [COMPATIBILITY.md](COMPATIBILITY.md) 为准。
+>
+> 已知过期/错误的地方（2026-11-29 复核）：
+>
+> | 本文写的 | 实际 |
+> |---|---|
+> | 「无任何 C++ 编译器、无 CUDA Toolkit」 | 早已装好（见下） |
+> | 驱动 `581.94` | `621.14` |
+> | CUDA 在 `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.x` | 装在 **`D:\CUDA\v13.3`**（13.3.73） |
+> | MSVC 在 `D:\VS\BuildTools`（本文默认指向 x86 的 BuildTools） | 两处都有可用 vcvars：`D:\VS\BuildTools` 与 `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools` |
+> | 生成器用 `Visual Studio 17 2022`、产物在 `build\Release\` | 实际用 **Ninja**，产物直接在 `build\` |
+> | 「对照 `/tools/verify.py` 的结果」 | **仓库里没有任何 Python**，`verify.py` 不存在；对照用 `dsv41_verify.exe` |
+> | CUDA 组件里勾选 `Libraries`（「cuBLAS 等，后续 kernel 可能用」） | 本引擎**零外部依赖**，不用 cuBLAS / cuDNN |
+>
+> 保留这份文档的价值只剩一个：当时的**安装步骤与勾选项**（第 2、3 节）对
+> 一台裸机仍有参考意义。
+
+> 原始说明：目标：让 `<repo>\cpp` 的代码能被编译验证。本清单按顺序执行即可，
+> 全程约 40–60 分钟（含下载）。
 
 ---
 

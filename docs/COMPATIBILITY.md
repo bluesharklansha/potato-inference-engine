@@ -35,10 +35,26 @@
 
 ### 工具链层面：**CUDA 13.x 已经不支持了**
 
+实测（本机 CUDA 13.3.73，原文照抄，注意不是按数值排序）：
+
 ```
-nvcc --list-gpu-arch          (CUDA 13.3)
-  compute_75  80  86  87  88  89  90  100  103  110  120  121
-       ↑ 没有 60 / 61 / 62
+$ nvcc --version | tail -1
+Cuda compilation tools, release 13.3, V13.3.73
+
+$ nvcc --list-gpu-arch
+compute_75
+compute_80
+compute_86
+compute_87
+compute_88
+compute_89
+compute_90
+compute_100
+compute_110
+compute_103
+compute_120
+compute_121
+        ↑ 没有 60 / 61 / 62
 ```
 
 CUDA **13.0 起移除了 Maxwell / Pascal / Volta**。
@@ -142,9 +158,15 @@ set(DSV41_CUDA_ARCH "" CACHE STRING "...")   # 留空 = 自动探测
 可用环境变量覆盖：
 
 ```powershell
-$env:DSV41_ENGRAM_CACHE_GIB='8'      # 直接指定预算
-$env:DSV41_ENGRAM_RESERVE_GIB='96'   # 改预留（内存小的机器调小）
+$env:DSV41_ENGRAM_RESERVE_GIB='96'   # 改「预留」量（内存小的机器调小）
+$env:DSV41_ENGRAM_SCALE='0.5'        # 按比例缩放 Engram 表占用（可选）
 ```
+
+> **注意：`DSV41_ENGRAM_CACHE_GIB` 这个变量不存在**（旧文档写过，代码里从未读它 —— 设了
+> 也不会报错，只会被静默忽略）。
+> 缓存预算真正的入口是 `TransformerParams::engram_cache_bytes`（一个结构体字段），
+> 各诊断工具里都显式写成 `1 GiB`；预算为 0 时按「可用内存 − 预留」自动计算。
+> 想固定一个小预算，目前只能改调用方的参数，没有对应的环境变量。
 
 **② 显存不足时跳过该卡的常驻池**
 
@@ -179,11 +201,30 @@ $env:DSV41_ENGRAM_RESERVE_GIB='96'   # 改预留（内存小的机器调小）
 |---|---|
 | Linux / macOS | POSIX 分支已写但**从未编译验证** |
 | AMD / Intel GPU | 不支持，只有 CUDA 后端 |
-| Maxwell（sm_50）/ Volta（sm_70）/ Pascal（sm_60~62） | **代码支持，但需 CUDA ≤ 12.8** |
+| Maxwell（sm_50）/ Volta（sm_70）/ Pascal（sm_60~62） | **代码层面兼容**，但需 CUDA ≤ 12.8 才能在工具链上编过；**未在真机 Pascal 卡上验证过** |
 | sm_100+（Blackwell） | CMake 接受，但未在真机验证 |
+| **纯 CPU 构建（`-DDSV41_WITH_CUDA=OFF`）** | **当前不可用**：`cpp/include/cuda/*.cuh` 与 `gpu_weights.hpp` 无条件 `#include <cuda_runtime.h>`，且若干只有 `.cu` 源的目标未受开关保护 |
 | 多机 / 多进程 / 张量并行 | 不支持，单进程 |
 | 并发请求 | 单请求串行（引擎单实例） |
 | 非 x86（ARM） | 不支持（AVX2） |
+
+### 架构配置实测矩阵
+
+本机：2× NVIDIA CMP 40HX（`compute_cap 7.5`，驱动 621.14），CUDA 13.3.73，CMake 4.4.0，
+MSVC 19.44.35207，Ninja。判据是「配置 + 全量编译都过」。
+
+| `DSV41_CUDA_ARCH` | 结果 | 说明 |
+|---|---|---|
+| 留空（自动探测） | ✅ 编过 | `PIE: 探测到 GPU compute_cap -> CUDA 架构 75` |
+| `75` | ✅ 编过 | 本机唯一可用架构 |
+| `61;75` | ✅ 编过（61 被剔除 + 警告） | 警告里列出本机 nvcc 支持的完整列表 |
+| `61` | ❌ 配置期 `FATAL_ERROR` | 「所有请求的架构都不被当前 CUDA 支持」→ 需 CUDA 12.8 |
+| `999` | ❌ 配置期 `FATAL_ERROR` | 同上 |
+| `abc` | ❌ 配置期 `FATAL_ERROR` | 现给出专门提示：期望两位数字 |
+| `-DDSV41_WITH_CUDA=OFF` | ❌ **配置期失败** | 见上表「纯 CPU 构建」一行 |
+
+> 这张表只覆盖一台机器的实测。**Pascal / Volta / Blackwell 上能编能跑这件事没有被验证过** ——
+> 代码里没有 sm_80+ 特性是静态检查结论，不等于在真机上跑通过。
 
 ---
 
@@ -194,18 +235,19 @@ $env:DSV41_ENGRAM_RESERVE_GIB='96'   # 改预留（内存小的机器调小）
 cmake -B build -DDSV41_CUDA_ARCH="61;75"
 
 # 2. 用哪几张卡（必填，写错会静默纯 CPU）
+#    注意是 GPUS（复数）；设 DSV41_GPU 不报错但会被静默忽略
 $env:DSV41_GPUS='0,1'
 
-# 3. 两卡分工（默认按实测带宽自动 4:2）
-$env:DSV41_LANE_SPLIT='5:1'
+# 3. Engram 预留量（内存小的机器调小）
+$env:DSV41_ENGRAM_RESERVE_GIB='96'
 
-# 4. Engram 缓存（默认按公式；内存小的机器建议直接给小的值）
-$env:DSV41_ENGRAM_CACHE_GIB='1'
-
-# 5. 常驻池大小 / 分区
+# 4. 常驻池大小 / 分区
 $env:DSV41_RESIDENT_MB='5120'
 $env:DSV41_ZONE_M='0'
 ```
+
+> **不要再设 `DSV41_LANE_SPLIT`** —— 这个变量不存在，代码里从未读它（旧文档写过）。
+> 两卡之间的分工由引擎按实测带宽自动决定，没有对应的环境变量开关。
 
 启动后先看三行确认：
 
