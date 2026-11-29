@@ -293,6 +293,17 @@ bool Transformer::load(const GgufLoader& loader, const ModelParams& p,
         rc.enable_prefetch = false;  // 预取暂不启用（需要路由信息）
 
         // 三区划分：m 个专家 x 3 张量 = 3m 槽
+        // 投机预取的专用槽区：默认 18 = 一层 6 个路由专家 x 3 块
+        // （gate/up/down 各 2.90~3.04 MiB，一块一槽）。只占 54 MiB 显存。
+        // 实测投机预取不成立（预取开销 > 省下的），默认 0 = 关掉专用区。
+        // DSV41_PREFETCH_SLOTS=18 可打开实验。
+        {
+            int32_t pf = 0;   // 默认 0：投机预取实测不成立（见 commit）
+            if (const char* v = std::getenv("DSV41_PREFETCH_SLOTS")) {
+                pf = std::atoi(v);
+            }
+            rc.prefetch_slots = pf > 0 ? pf : 0;
+        }
         if (p.resident_zone_m > 0) {
             const int32_t m_slots = p.resident_zone_m * 3;
             rc.compute_slots = m_slots;
@@ -622,6 +633,13 @@ bool Transformer::load(const GgufLoader& loader, const ModelParams& p,
             rc.slot_bytes = kSlotBytes;
             rc.n_slots = static_cast<int32_t>(slots);
             rc.enable_prefetch = false;
+            {
+                int32_t pf = 0;   // 默认 0：投机预取实测不成立（见 commit）
+                if (const char* v = std::getenv("DSV41_PREFETCH_SLOTS")) {
+                    pf = std::atoi(v);
+                }
+                rc.prefetch_slots = pf > 0 ? pf : 0;
+            }
             if (p.resident_zone_m > 0) {
                 const int32_t m_slots = p.resident_zone_m * 3;
                 rc.compute_slots = m_slots;

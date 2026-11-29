@@ -538,15 +538,39 @@ void ExpertResidentPool::prefetch_async(int32_t layer, int32_t expert,
     if (index_.find(k) != index_.end()) {
         return;   // 已经有了（不管 Resident 还是 Prefetching），不重复搬
     }
-    // ★ 只找真正空闲的槽，**绝不驱逐**：预取是投机的，不能挤掉确定性数据
+    // ★ 只在**专用保留区**里找槽：区间 [n_slots - prefetch_slots, n_slots)
+    //
+    // 这样预取既不会挤掉确定性数据的槽，也不用扫整个池（O(1972) -> O(18)）。
+    // 保留区满了就驱逐保留区里最久没用的那个（它本来就是投机的）。
+    const int32_t lo = (cfg_.prefetch_slots > 0 &&
+                        cfg_.prefetch_slots < cfg_.n_slots)
+                           ? cfg_.n_slots - cfg_.prefetch_slots
+                           : cfg_.n_slots;
     int32_t slot = -1;
-    if (cfg_.partitioned()) {
-        slot = find_free_slot_in_zone(2);
-        if (slot < 0) slot = find_free_slot_in_zone(1);
+    int32_t victim = -1;
+    int32_t victim_last = -1;
+    for (int32_t i = lo; i < cfg_.n_slots; ++i) {
+        auto& si = slots_[static_cast<size_t>(i)];
+        if (si.state == SlotState::Empty) {
+            slot = i;
+            break;
+        }
+        if (si.state == SlotState::Prefetching) {
+            continue;   // 别抢正在飞的
+        }
+        if (victim < 0 ||
+            static_cast<int32_t>(si.last_used) < victim_last) {
+            victim = i;
+            victim_last = static_cast<int32_t>(si.last_used);
+        }
     }
-    if (slot < 0) slot = find_free_slot();
+    if (slot < 0 && victim >= 0) {
+        release_slot(victim);   // release_slot 内部会先等 Prefetching 的事件
+        slot = victim;
+        ++stats_.evictions;
+    }
     if (slot < 0) {
-        return;   // 没空闲槽，放弃（不影响正确性，只是少命中一次）
+        return;   // 专用区没位置，放弃（不影响正确性，只是少命中一次）
     }
     if (prefetch_stream_ == nullptr) {
         cudaStream_t st = nullptr;
