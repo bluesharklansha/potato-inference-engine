@@ -105,9 +105,13 @@ cmake --build build
 
 ## 5. 已知限制
 
-1. **纯 CPU 构建编不过。** `cpp/include/cuda/*.cuh`（9 个）无条件 `#include <cuda_runtime.h>`，
-   而 `expert_stream.cpp` / `gpu_weights.cpp` 会包含它们。CMake 层已经能配置（不再报
-   `can not determine linker language`），但代码层还差条件编译。**别把 `WITH_CUDA=OFF` 当可用特性。**
+1. **纯 CPU 构建编不过。** 头文件那一层已经解决（`include/cuda/cuda_compat.hpp` 让
+   `include/cuda/*.cuh` 在没有 CUDA 头时也能被宿主 `.cpp` 包含），但**源码层还差**：
+   `expert_stream.cpp`(189 处) / `gpu_weights.cpp`(128) / `expert_resident.cpp`(53) /
+   `transformer.cpp`(23) / `moe_forward.cpp`(3) 直接调用 CUDA API，没有包在
+   `#ifdef DSV41_WITH_CUDA` 里；另有 9 个诊断工具包含 `cuda/*.cuh` 后直接调用 kernel。
+   实测 `-k 0` 全量编译：**14 个文件失败**（5 个引擎 + 9 个工具），其余全部通过。
+   **别把 `WITH_CUDA=OFF` 当可用特性。**
 2. **Windows only。** POSIX 分支写在代码里但从未编译验证。
 3. **必须给 `DSV41_GPUS`。** 不设就是纯 CPU 推理，慢上百倍。变量名是 `GPUS`（复数），
    写成 `DSV41_GPU` 不报错但会被静默忽略。

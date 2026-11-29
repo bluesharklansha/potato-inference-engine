@@ -203,7 +203,7 @@ $env:DSV41_ENGRAM_SCALE='0.5'        # 按比例缩放 Engram 表占用（可选
 | AMD / Intel GPU | 不支持，只有 CUDA 后端 |
 | Maxwell（sm_50）/ Volta（sm_70）/ Pascal（sm_60~62） | **代码层面兼容**，但需 CUDA ≤ 12.8 才能在工具链上编过；**未在真机 Pascal 卡上验证过** |
 | sm_100+（Blackwell） | CMake 接受，但未在真机验证 |
-| **纯 CPU 构建（`-DDSV41_WITH_CUDA=OFF`）** | **当前不可用**：`cpp/include/cuda/*.cuh` 与 `gpu_weights.hpp` 无条件 `#include <cuda_runtime.h>`，且若干只有 `.cu` 源的目标未受开关保护 |
+| **纯 CPU 构建（`-DDSV41_WITH_CUDA=OFF`）** | **当前不可用**：头文件层已用 `include/cuda/cuda_compat.hpp` 解决，但 **5 个引擎源文件**（`expert_stream`/`gpu_weights`/`expert_resident`/`transformer`/`moe_forward`）和 **9 个诊断工具**直接调用 CUDA API 且未包 `#ifdef`；实测 `-k 0` 全量编译有 **14 个文件失败** |
 | 多机 / 多进程 / 张量并行 | 不支持，单进程 |
 | 并发请求 | 单请求串行（引擎单实例） |
 | 非 x86（ARM） | 不支持（AVX2） |

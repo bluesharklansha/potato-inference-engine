@@ -146,6 +146,9 @@ cmake -B build -G Ninja -DDSV41_WITH_CUDA=OFF    # 配置能过
 cmake --build build                              # 编译失败
 ```
 
-原因：`cpp/include/cuda/*.cuh`（9 个）无条件 `#include <cuda_runtime.h>`，而
-`expert_stream.cpp` / `gpu_weights.cpp` 会包含它们。详见 COMPATIBILITY.md
-「已知不支持 / 未验证」表。
+原因：头文件层已经解决（`include/cuda/cuda_compat.hpp` 让 `.cuh` 在没有 CUDA 头时也能被
+宿主 `.cpp` 包含），剩下的是**源码层**：`expert_stream.cpp` / `gpu_weights.cpp` /
+`expert_resident.cpp` / `transformer.cpp` / `moe_forward.cpp` 直接调用 CUDA API 且未包
+`#ifdef DSV41_WITH_CUDA`，另有 9 个诊断工具包含 `cuda/*.cuh` 后直接起 kernel。
+实测 `-k 0` 全量编译：14 个文件失败，其余全部通过。
+详见 COMPATIBILITY.md「已知不支持 / 未验证」表。

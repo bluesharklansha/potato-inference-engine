@@ -142,6 +142,10 @@ foreach ($label in $fatal.Keys) {
         $lines = Get-TextLines $rel
         for ($i = 0; $i -lt $lines.Count; $i++) {
             if ($lines[$i] -match $rx) {
+                # 文档里写的形如 \\nas\... 是占位示例，不是真实网络路径。
+                # 命中值里带省略号的按示例处理，避免把文档示例报成泄漏。
+                $val = [regex]::Match($lines[$i], $rx).Value
+                if ($val -match '\.\.\.') { continue }
                 $hits += [pscustomobject]@{ File = $rel; Line = $i + 1; Text = $lines[$i].Trim() }
             }
         }
