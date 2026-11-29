@@ -64,6 +64,7 @@ struct ResidentSlot {
     int32_t  layer = -1;
     int32_t  expert = -1;
     int32_t  tag = 0;          // 0=gate, 1=up, 2=down
+    void*    ev = nullptr;     // 该槽最后一次装载的事件（预取要用）
     int32_t  zone = 0;         // 0=热, 1=计算, 2=预取（分区模式下有效）
     uint64_t last_used = 0;
 };
@@ -158,6 +159,15 @@ public:
     ///
     /// src 是该专家在 mmap 里的地址，bytes 是其字节数。
     /// tag: 0=gate, 1=up, 2=down（一个专家有 3 个张量，各自独立成槽）
+    /// 投机预取：把一个专家的某一块权重异步装进池（池自己的流）。
+    /// 只用真正空闲的槽（绝不驱逐），线程安全，拷完 record 事件；
+    /// 消费者命中时让消费流等该事件（预取流与消费流不同，无隐式顺序）。
+    void prefetch_async(int32_t layer, int32_t expert, int32_t tag,
+                        const void* src, int64_t bytes);
+
+    /// 同步预取流
+    void prefetch_sync();
+
     const void* ensure_resident(int32_t layer, int32_t expert, int32_t tag,
                                 const void* src, int64_t bytes,
                                 std::string* error = nullptr,
@@ -308,6 +318,8 @@ private:
     /// 改成一次大分配 + 自己切片：零碎片，分配次数 496 -> 1。
     void*   pool_base_ptr_ = nullptr;
     int64_t pool_total_bytes_ = 0;
+    std::mutex mu_;                    // 保护 index_/slots_（预取与确定性请求并发）
+    void* prefetch_stream_ = nullptr;  // 池自己的预取流
     std::unordered_map<Key, int32_t, KeyHash> index_;   // key -> slot
     std::list<int32_t> lru_;   // 槽位索引，front = 最久未用
 

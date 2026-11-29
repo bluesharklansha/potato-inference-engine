@@ -248,6 +248,13 @@ void ExpertResidentPool::mark_used(int32_t slot) {
 }
 
 void ExpertResidentPool::release_slot(int32_t slot) {
+    // 预取中的槽复用前必须等它的拷贝完成，否则新数据会被在飞的拷贝覆写
+    {
+        auto& _s = slots_[static_cast<size_t>(slot)];
+        if (_s.state == SlotState::Prefetching && _s.ev != nullptr) {
+            cudaEventSynchronize(static_cast<cudaEvent_t>(_s.ev));
+        }
+    }
     if (slot < 0 || slot >= static_cast<int32_t>(slots_.size())) return;
     auto& s = slots_[static_cast<size_t>(slot)];
     if (s.layer >= 0 && s.expert >= 0) {
@@ -372,10 +379,31 @@ const void* ExpertResidentPool::ensure_resident(int32_t layer,
         return nullptr;
     }
 
+    // 消费流（命中路径等预取事件时要用，必须提前算出来）
+    const cudaStream_t _cstream =
+        (ld_stream != nullptr)
+            ? static_cast<cudaStream_t>(ld_stream)
+            : ((load_stream_ != nullptr) ? static_cast<cudaStream_t>(load_stream_)
+                                         : matvec_stream());
+
+    std::lock_guard<std::mutex> _lk(mu_);
+
     // ---- 命中 ----
     auto it = index_.find(Key{layer, expert, tag});
     if (it != index_.end()) {
         auto& s = slots_[static_cast<size_t>(it->second)];
+        // 投机预取正在搬：预取流和消费流不同，没有隐式顺序，
+        // 必须让消费流等它的事件。
+        if (s.state == SlotState::Prefetching && s.ev != nullptr) {
+            if (cudaStreamWaitEvent(_cstream, static_cast<cudaEvent_t>(s.ev), 0) ==
+                cudaSuccess) {
+                s.state = SlotState::Resident;
+                ++stats_.deterministic_hits;
+                mark_used(it->second);
+                return s.device_ptr;
+            }
+            // 等不了就当作没命中，走正常装载
+        }
         if (s.state == SlotState::Resident) {
             ++stats_.deterministic_hits;
             mark_used(it->second);
@@ -486,6 +514,85 @@ const void* ExpertResidentPool::ensure_resident(int32_t layer,
     stats_.bytes_loaded += bytes;
 
     return s.device_ptr;
+}
+
+// ---------------------------------------------------------------------------
+// 投机预取（池内部实现）
+//
+// 为什么必须实现在池里：ensure_resident 依赖「拷贝流 == 消费流」的隐式顺序
+// （见上面对 cudaMemcpyAsync 的注释），并在拷贝后立刻把槽标 Resident。
+// 从外部用外来流驱动它，顺序保证消失 -> 消费者读未填完的槽 -> 驱动层踩内存
+// （实测 nvcuda64.dll 0xc0000005）。
+//
+// 这里：池自己一条预取流 + 每槽一个事件 + 一把锁 + **只写空闲槽**。
+// ---------------------------------------------------------------------------
+void ExpertResidentPool::prefetch_async(int32_t layer, int32_t expert,
+                                        int32_t tag, const void* src,
+                                        int64_t bytes) {
+    if (!ready() || src == nullptr || bytes <= 0 ||
+        bytes > cfg_.slot_bytes) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    const Key k{layer, expert, tag};
+    if (index_.find(k) != index_.end()) {
+        return;   // 已经有了（不管 Resident 还是 Prefetching），不重复搬
+    }
+    // ★ 只找真正空闲的槽，**绝不驱逐**：预取是投机的，不能挤掉确定性数据
+    int32_t slot = -1;
+    if (cfg_.partitioned()) {
+        slot = find_free_slot_in_zone(2);
+        if (slot < 0) slot = find_free_slot_in_zone(1);
+    }
+    if (slot < 0) slot = find_free_slot();
+    if (slot < 0) {
+        return;   // 没空闲槽，放弃（不影响正确性，只是少命中一次）
+    }
+    if (prefetch_stream_ == nullptr) {
+        cudaStream_t st = nullptr;
+        if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) !=
+            cudaSuccess) {
+            return;
+        }
+        prefetch_stream_ = static_cast<void*>(st);
+    }
+    if (cudaSetDevice(cfg_.device) != cudaSuccess) {
+        return;
+    }
+    auto& s = slots_[static_cast<size_t>(slot)];
+    if (cudaMemcpyAsync(s.device_ptr, src, static_cast<size_t>(bytes),
+                        cudaMemcpyHostToDevice,
+                        static_cast<cudaStream_t>(prefetch_stream_)) !=
+        cudaSuccess) {
+        return;
+    }
+    if (s.ev == nullptr) {
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) !=
+            cudaSuccess) {
+            return;
+        }
+        s.ev = static_cast<void*>(ev);
+    }
+    if (cudaEventRecord(static_cast<cudaEvent_t>(s.ev),
+                        static_cast<cudaStream_t>(prefetch_stream_)) !=
+        cudaSuccess) {
+        return;
+    }
+    s.layer = layer;
+    s.expert = expert;
+    s.tag = tag;
+    s.state = SlotState::Prefetching;
+    index_[k] = slot;
+    mark_used(slot);
+    stats_.bytes_loaded += bytes;
+}
+
+void ExpertResidentPool::prefetch_sync() {
+    if (prefetch_stream_ == nullptr) {
+        return;
+    }
+    cudaStreamSynchronize(static_cast<cudaStream_t>(prefetch_stream_));
 }
 
 int32_t ExpertResidentPool::warm_from_heat(

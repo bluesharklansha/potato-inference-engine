@@ -1189,12 +1189,33 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                 if (np > 0) {
                     for (int32_t si = 0; si < n_streams; ++si) {
                         ExpertStream* e2 = ws->expert_streams[(size_t)si];
-                        if (e2 != nullptr && e2->ready()) {
-                            // 必须先 set_layer：ensure_resident 用 layer_ 做键，
-                            // 而 layer_ 平时是 lane 线程里才设的，这里还是上一层。
-                            e2->set_layer(ws->last_layer);
-                            e2->prefetch_experts(w.gate_exps, w.up_exps,
-                                                 w.down_exps, 384, pred, np);
+                        if (e2 == nullptr || !e2->ready()) {
+                            continue;
+                        }
+                        ExpertResidentPool* pool = e2->resident_pool();
+                        if (pool == nullptr) {
+                            continue;
+                        }
+                        // 直接调池的 prefetch_async：池自己管流/事件/锁，
+                        // 只用空闲槽、绝不驱逐。键用 L+1（这些专家给下一层）。
+                        const QuantWeight* W[3] = {&w.gate_exps, &w.up_exps,
+                                                   &w.down_exps};
+                        for (int32_t t2 = 0; t2 < 3; ++t2) {
+                            const int64_t rpe = W[t2]->n_out / 384;
+                            const int64_t bytes = rpe * W[t2]->row_bytes();
+                            if (rpe <= 0 || bytes <= 0) {
+                                continue;
+                            }
+                            for (int32_t m2 = 0; m2 < np; ++m2) {
+                                const int32_t eid = pred[m2];
+                                if (eid < 0 || eid >= 384) {
+                                    continue;
+                                }
+                                const uint8_t* src =
+                                    W[t2]->data + static_cast<int64_t>(eid) * bytes;
+                                pool->prefetch_async(ws->last_layer + 1, eid, t2,
+                                                     src, bytes);
+                            }
                         }
                     }
                 }

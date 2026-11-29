@@ -146,6 +146,11 @@ public:
                           const QuantWeight& down_exps, int32_t n_exp,
                           const int32_t* ids, int32_t n);
 
+    /// 取常驻池（投机预取要直接调池的 prefetch_async）
+    [[nodiscard]] ExpertResidentPool* resident_pool() const noexcept {
+        return resident_;
+    }
+
     void set_resident_pool(ExpertResidentPool* pool) noexcept {
         resident_ = pool;
     }
