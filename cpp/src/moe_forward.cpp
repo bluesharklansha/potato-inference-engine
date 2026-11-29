@@ -975,8 +975,11 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
         //
         // 所以默认：CPU 2 专家 / 8 线程 / 每次领 1 个，GPU 每次领 2 个。
         const int32_t kCpuExperts = [] {
+            // 实测：默认 2 会让 CPU 抢走 3/6 个专家，两张卡只剩 2 和 1，
+            // 其中一张大部分时间空闲（用户观察到 0% 占用）。
+            // 1 个最优：gpu0=2 gpu1=2 cpu=1 -> 1.06 s（CPU 关是 1.52 s）。
             const char* v = std::getenv("DSV41_CPU_EXPERTS");
-            return v != nullptr ? std::atoi(v) : 2;
+            return v != nullptr ? std::atoi(v) : 1;
         }();
         const int32_t kCpuThreads = [] {
             const char* v = std::getenv("DSV41_CPU_THREADS");
@@ -1010,14 +1013,19 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
         // 就成了关键路径（实测 1.30 -> 1.54 s，route 37.9 -> 44~52 ms）。
         //
         // 改成：所有 lane 从同一个原子计数器领任务，谁先回头谁多拿。
-        //   GPU lane pull 大小 = DSV41_PULL_GPU（默认 2，>=2 才有批量，
+        //   GPU lane pull 大小 = DSV41_PULL_GPU（默认 1）
+        //     实测「领得越少越快」，单调：
+        //       n=1 1.07s/558ms   n=2 1.29s/722ms   n=3 1.45s/986ms   n=6 2.23s/1242ms
+        //     原因：领一大批时一条 lane 把专家全抓走，**另一张卡全程空闲**，
+        //     聚合带宽减半。领 1 个时两 lane 交替抢，两张卡同时在搬。
+        //   （原注释：>=2 才有批量，如下）
         //     因为 forward_batch 是一次入队+层末一次同步，逐个算会退化）
         //   CPU lane pull 大小 = DSV41_PULL_CPU（默认 1，随时可退）
         std::atomic<int32_t> next_expert{0};
         const int32_t kPullGpu = [] {
             const char* v = std::getenv("DSV41_PULL_GPU");
-            const int32_t n = v != nullptr ? std::atoi(v) : 2;
-            return n > 0 ? n : 2;
+            const int32_t n = v != nullptr ? std::atoi(v) : 1;
+            return n > 0 ? n : 1;
         }();
         const int32_t kPullCpu = [] {
             const char* v = std::getenv("DSV41_PULL_CPU");
@@ -1027,6 +1035,8 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
         // CPU lane 最多能拿多少（0 = 只能由 GPU 算）
         const int32_t kCpuCap = use_cpu_lane ? kCpuExperts : 0;
         std::atomic<int32_t> cpu_taken{0};
+        // 每条 lane 本层领到几个专家（诊断「某张卡 0 占用」用）
+        static std::atomic<int32_t> lane_taken[8];
 
         if (use_cpu_lane) {
             static int dbg_cpu = 0;
@@ -1071,6 +1081,9 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                         lane.wws.push_back(r.weights[static_cast<size_t>(k)]);
                     }
                     if (lane.eids.empty()) break;
+                    lane_taken[i].fetch_add(
+                        static_cast<int32_t>(lane.eids.size()),
+                        std::memory_order_relaxed);
                     bret = es->forward_batch(
                         w.gate_exps, w.up_exps, w.down_exps,
                         lane.eids.data(), lane.wws.data(),
@@ -1121,7 +1134,18 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                     while (static_cast<int32_t>(lane.eids.size()) < kPullCpu) {
                         const int32_t k = next_expert.fetch_add(1);
                         if (k >= p.n_used) break;
-                        if (cpu_taken.fetch_add(1) >= kCpuCap) break;   // 到上限就收手
+                        // 先占一个名额再判断：占到了才自增，占不到就不动计数器
+                        // （原来的 fetch_add 先自增再比较，计数器比实际多 1）
+                        int32_t cur = cpu_taken.load(std::memory_order_relaxed);
+                        bool got = false;
+                        while (cur < kCpuCap) {
+                            if (cpu_taken.compare_exchange_weak(
+                                    cur, cur + 1, std::memory_order_relaxed)) {
+                                got = true;
+                                break;
+                            }
+                        }
+                        if (!got) break;
                         lane.eids.push_back(r.experts[static_cast<size_t>(k)]);
                         lane.wws.push_back(r.weights[static_cast<size_t>(k)]);
                     }
@@ -1160,6 +1184,24 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
 
         for (auto& t : ths) {
             if (t.joinable()) t.join();
+        }
+
+        {
+            static std::atomic<int> _pl{0};
+            const int pl = _pl.fetch_add(1);
+            if (pl < 8) {
+                std::fprintf(stderr, "[LANEWORK] layer=%d n_used=%d ->", 
+                             ws->last_layer, p.n_used);
+                for (int32_t i = 0; i < n_streams; ++i) {
+                    std::fprintf(stderr, " gpu%d=%d", i,
+                                 lane_taken[i].load(std::memory_order_relaxed));
+                }
+                std::fprintf(stderr, " cpu=%d\n",
+                             cpu_taken.load(std::memory_order_relaxed));
+                for (int32_t i = 0; i < 8; ++i) {
+                    lane_taken[i].store(0, std::memory_order_relaxed);
+                }
+            }
         }
 
         bool all_ok = true;

@@ -735,3 +735,11 @@ target_link_libraries(diag_cpu_prefetch PRIVATE dsv41_core)
 
 add_executable(test_cpu_pool tools/test_cpu_pool.cpp)
 target_link_libraries(test_cpu_pool PRIVATE dsv41_core)
+
+# --- diag_h2d_stage：mmap 直搬 vs 先 memcpy 到 pinned 再搬 ---
+if(DSV41_WITH_CUDA)
+  add_executable(diag_h2d_stage tools/diag_h2d_stage.cu)
+  target_link_libraries(diag_h2d_stage PRIVATE dsv41_core)
+  set_target_properties(diag_h2d_stage PROPERTIES
+                        CUDA_ARCHITECTURES "${DSV41_CUDA_ARCH}")
+endif()

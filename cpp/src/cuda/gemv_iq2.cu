@@ -3,6 +3,7 @@
 // ============================================================================
 #include "cuda/gemv_iq2.cuh"
 #include "iq_grids_cuda.cuh"
+#include <cstdlib>
 
 namespace dsv41 {
 namespace cuda {
@@ -99,6 +100,89 @@ __global__ void gemv_iq2_xxs_kernel(const BlockIQ2XXS* __restrict__ w,
     if (threadIdx.x == 0) y[row] = sdata[0];
 }
 
+// ---------------------------------------------------------------------------
+// warp-per-row 版本
+//
+// 老 kernel 每个 block 用 256 线程，但只有 nblk 个线程有活干
+// （gate/up: nblk=20，down: nblk=9），利用率 3~8%。
+//
+// 这里改成一行一个 warp，32 个 lane 各管 8 个权重 —— 32*8 = 256 = 一整块。
+// 归约用 __shfl_down_sync，不再需要 shared memory 和 __syncthreads。
+// ---------------------------------------------------------------------------
+__global__ void gemv_iq2_xxs_warp_kernel(const BlockIQ2XXS* __restrict__ w,
+                                         const float* __restrict__ x,
+                                         float* __restrict__ y, int32_t n_rows,
+                                         int32_t n_cols) {
+    const int32_t row = blockIdx.x;
+    if (row >= n_rows) return;
+
+    const int32_t lane = threadIdx.x;                  // 0..31
+    const int32_t nblk = n_cols / kIQ2XXSBlockElems;
+    const BlockIQ2XXS* rowp = w + static_cast<int64_t>(row) * nblk;
+
+    // lane j -> 第 j 组（8 个权重）。ib32 = j/4，l = j%4
+    const int32_t ib32 = lane >> 2;
+    const int32_t l = lane & 3;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+    for (int32_t bi = 0; bi < nblk; ++bi) {
+        const BlockIQ2XXS& blk = rowp[bi];
+        const float d = h2f(blk.d);
+        const uint8_t* aux_bytes =
+            reinterpret_cast<const uint8_t*>(&blk) + sizeof(uint16_t);
+        // 4 个相邻 lane 读同一段 8 字节里的不同部分 -> 合并
+        const uint8_t* aux8 = aux_bytes + ib32 * 8;
+        const uint32_t aux32_1 =
+            static_cast<uint32_t>(aux8[4]) |
+            (static_cast<uint32_t>(aux8[5]) << 8) |
+            (static_cast<uint32_t>(aux8[6]) << 16) |
+            (static_cast<uint32_t>(aux8[7]) << 24);
+        const float db =
+            d * (0.5f + static_cast<float>(aux32_1 >> 28)) * 0.25f;
+        const int32_t gi = aux8[l];
+        const uint8_t signs =
+            __ldg(&kSignsIQ2XSCuda[(aux32_1 >> (7 * l)) & 127u]);
+
+        const float* xg = x + static_cast<int64_t>(bi) * kIQ2XXSBlockElems +
+                          lane * 8;
+        const int32_t g0 = __ldg(&kIQ2XXSGridCuda[gi][0]);
+        const int32_t g1 = __ldg(&kIQ2XXSGridCuda[gi][1]);
+        const int32_t g2 = __ldg(&kIQ2XXSGridCuda[gi][2]);
+        const int32_t g3 = __ldg(&kIQ2XXSGridCuda[gi][3]);
+        const int32_t g4 = __ldg(&kIQ2XXSGridCuda[gi][4]);
+        const int32_t g5 = __ldg(&kIQ2XXSGridCuda[gi][5]);
+        const int32_t g6 = __ldg(&kIQ2XXSGridCuda[gi][6]);
+        const int32_t g7 = __ldg(&kIQ2XXSGridCuda[gi][7]);
+
+        // 符号是精确的 ±1，先乘再乘 db 与 db*grid*sign 逐位相同
+        a0 = fmaf(db * static_cast<float>(g0) *
+                      ((signs & 1u) ? -1.0f : 1.0f), xg[0], a0);
+        a1 = fmaf(db * static_cast<float>(g1) *
+                      ((signs & 2u) ? -1.0f : 1.0f), xg[1], a1);
+        a2 = fmaf(db * static_cast<float>(g2) *
+                      ((signs & 4u) ? -1.0f : 1.0f), xg[2], a2);
+        a3 = fmaf(db * static_cast<float>(g3) *
+                      ((signs & 8u) ? -1.0f : 1.0f), xg[3], a3);
+        a4 = fmaf(db * static_cast<float>(g4) *
+                      ((signs & 16u) ? -1.0f : 1.0f), xg[4], a4);
+        a5 = fmaf(db * static_cast<float>(g5) *
+                      ((signs & 32u) ? -1.0f : 1.0f), xg[5], a5);
+        a6 = fmaf(db * static_cast<float>(g6) *
+                      ((signs & 64u) ? -1.0f : 1.0f), xg[6], a6);
+        a7 = fmaf(db * static_cast<float>(g7) *
+                      ((signs & 128u) ? -1.0f : 1.0f), xg[7], a7);
+    }
+
+    float acc = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+    // warp 归约，5 次 shuffle
+    for (int32_t off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) y[row] = acc;
+}
+
 __global__ void dequant_iq2_xxs_kernel(const BlockIQ2XXS* __restrict__ src,
                                        float* __restrict__ dst,
                                        int32_t n_cols) {
@@ -141,6 +225,16 @@ cudaError_t gemv_iq2_xxs(const BlockIQ2XXS* weights, const float* x, float* y,
         return cudaErrorInvalidValue;
     }
     if (n_cols % kIQ2XXSBlockElems != 0) return cudaErrorInvalidValue;
+    // DSV41_GEMV_WARP=1 走 warp-per-row 版本（默认）
+    static const bool kWarp = [] {
+        const char* v = std::getenv("DSV41_GEMV_WARP");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (kWarp) {
+        gemv_iq2_xxs_warp_kernel<<<n_rows, 32, 0, stream>>>(
+            weights, x, y, n_rows, n_cols);
+        return cudaGetLastError();
+    }
     gemv_iq2_xxs_kernel<<<n_rows, 256, 0, stream>>>(weights, x, y, n_rows,
                                                     n_cols);
     return cudaGetLastError();
