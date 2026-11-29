@@ -59,9 +59,18 @@ struct ModelConfig {
         return static_cast<int64_t>(num_hidden_layers) * n_routed_experts;
     }
 
-    /// 每 token 真正要搬的专家数：6 路由 + 1 共享
+    /// 每 token 的 FFN 计算次数：6 路由 + 1 共享
+    ///
+    /// 注意：共享专家是**独立 2D 张量**（ffn_*_shexp，Q5_K）且**GPU 静态常驻**，
+    /// 每 token 搬 0 字节。所以这个 7 不能用来算搬运量 —— 那是
+    /// streamed_experts_per_token()（=6）的事。混用会让字节数虚高 16.7%。
     [[nodiscard]] constexpr int32_t active_experts_per_token() const noexcept {
         return num_experts_per_tok + n_shared_experts;
+    }
+
+    /// 每 token 真正需要**从低层搬运**的专家数（只有路由专家）
+    [[nodiscard]] constexpr int32_t streamed_experts_per_token() const noexcept {
+        return num_experts_per_tok;
     }
 
     /// 单专家参数量。SwiGLU: gate + up + down 各 h x moe_inter
@@ -88,7 +97,8 @@ struct ModelConfig {
         double bits_per_weight) const noexcept {
         const int64_t per = static_cast<int64_t>(
             static_cast<double>(params_per_expert()) * bits_per_weight / 8.0);
-        return per * active_experts_per_token();
+        // 用 streamed（=6）而不是 active（=7）：共享专家常驻，不搬
+        return per * streamed_experts_per_token();
     }
 };
 

@@ -901,6 +901,79 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
     // 有 expert_stream 时路由专家走 GPU（单专家 82.3ms -> 0.588ms），
     // 否则走 CPU。两条路径结果一致（GPU kernel 与 CPU 解码逐位对齐）。
     std::vector<float> y(static_cast<size_t>(p.dim), 0.0f);
+
+    // ---- 投机预取的「预测准确率」统计（只统计，不搬数据）----
+    //
+    // predicted(L) = 上一 token 的 L 层
+    //              ∪ 本 token 的 L-1 层
+    //              ∪ 本 token 的 L-2 层
+    //
+    // 如果这个并集覆盖不了实际的 top-k，预取就是白搬 —— 必须先量出来。
+    {
+        constexpr int32_t kMaxL = 64;
+        constexpr int32_t kMaxK = 8;
+        static int32_t prev_tok[kMaxL][kMaxK];
+        static int32_t prev_n[kMaxL];
+        static int32_t cur_tok[kMaxL][kMaxK];
+        static int32_t cur_n[kMaxL];
+        static int32_t last_layer_seen = -1;
+        static long long hit_sum = 0;
+        static long long tot_sum = 0;
+        static int tok_done = 0;
+        static int layer_cnt = 0;
+
+        const int32_t L = ws->last_layer < kMaxL ? ws->last_layer : kMaxL - 1;
+        if (last_layer_seen >= 0 && L <= last_layer_seen) {
+            // 层号回退 -> 新 token：本 token 的cur 变成下个 token 的 prev
+            for (int32_t i = 0; i < kMaxL; ++i) {
+                prev_n[i] = cur_n[i];
+                for (int32_t j = 0; j < kMaxK; ++j) {
+                    prev_tok[i][j] = cur_tok[i][j];
+                }
+            }
+            ++tok_done;
+        }
+        last_layer_seen = L;
+
+        const int32_t k = p.n_used < kMaxK ? p.n_used : kMaxK;
+        for (int32_t j = 0; j < k; ++j) {
+            cur_tok[L][j] = r.experts[static_cast<size_t>(j)];
+        }
+        cur_n[L] = k;
+
+        if (tok_done > 0) {
+            int32_t hit = 0;
+            for (int32_t j = 0; j < k; ++j) {
+                const int32_t e = r.experts[static_cast<size_t>(j)];
+                bool found = false;
+                for (int32_t m = 0; m < prev_n[L] && !found; ++m) {
+                    if (prev_tok[L][m] == e) found = true;
+                }
+                for (int32_t d = 1; d <= 2 && !found; ++d) {
+                    if (L - d < 0) { break; }
+                    for (int32_t m = 0; m < cur_n[L - d] && !found; ++m) {
+                        if (cur_tok[L - d][m] == e) found = true;
+                    }
+                }
+                if (found) { ++hit; }
+            }
+            hit_sum += hit;
+            tot_sum += k;
+        }
+
+        ++layer_cnt;
+        if ((layer_cnt % 40) == 0 && tot_sum > 0) {
+            const double rate = 100.0 * static_cast<double>(hit_sum) /
+                                static_cast<double>(tot_sum);
+            std::fprintf(stderr,
+                         "[PREDICT] %d 层后：预测命中 %lld/%lld = %.1f%%"
+                         "（换 token %d 次）\n",
+                         layer_cnt, hit_sum, tot_sum, rate, tok_done);
+            hit_sum = 0;
+            tot_sum = 0;
+        }
+    }
+
     ExpertWeights ew;
 
     // 多卡：ws->expert_streams 非空时优先，按专家 ID 哈希分流。
@@ -1037,6 +1110,11 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
         std::atomic<int32_t> cpu_taken{0};
         // 每条 lane 本层领到几个专家（诊断「某张卡 0 占用」用）
         static std::atomic<int32_t> lane_taken[8];
+        // 累计：每条 lane 的忙时（微秒）与专家数，跨 token 统计
+        static std::atomic<int64_t> lane_busy_us[8];
+        static std::atomic<int64_t> lane_experts[8];
+        static std::atomic<int64_t> wall_us_all{0};
+        static std::atomic<int> layers_all{0};
 
         if (use_cpu_lane) {
             static int dbg_cpu = 0;
@@ -1084,12 +1162,21 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                     lane_taken[i].fetch_add(
                         static_cast<int32_t>(lane.eids.size()),
                         std::memory_order_relaxed);
+                    const auto _fb0 = std::chrono::steady_clock::now();
                     bret = es->forward_batch(
                         w.gate_exps, w.up_exps, w.down_exps,
                         lane.eids.data(), lane.wws.data(),
                         static_cast<int32_t>(lane.eids.size()), x,
                         lane.out.data(), p.dim, p.inter_dim,
                         p.swiglu_limit, 384, &e);
+                    lane_busy_us[i].fetch_add(
+                        static_cast<int64_t>(
+                            std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - _fb0).count()),
+                        std::memory_order_relaxed);
+                    lane_experts[i].fetch_add(
+                        static_cast<int64_t>(lane.eids.size()),
+                        std::memory_order_relaxed);
                     if (!bret) break;
                 }
                 {
@@ -1187,20 +1274,27 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
         }
 
         {
-            static std::atomic<int> _pl{0};
-            const int pl = _pl.fetch_add(1);
-            if (pl < 8) {
-                std::fprintf(stderr, "[LANEWORK] layer=%d n_used=%d ->", 
-                             ws->last_layer, p.n_used);
+            const int nl = layers_all.fetch_add(1) + 1;
+            wall_us_all.fetch_add(static_cast<int64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - _t_exp0).count()),
+                std::memory_order_relaxed);
+            if ((nl % 40) == 0) {
+                const double wall = static_cast<double>(
+                    wall_us_all.load(std::memory_order_relaxed)) / 1000.0;
+                std::fprintf(stderr,
+                             "[LANECUM] %d 层 墙钟 %.0f ms |", nl, wall);
                 for (int32_t i = 0; i < n_streams; ++i) {
-                    std::fprintf(stderr, " gpu%d=%d", i,
-                                 lane_taken[i].load(std::memory_order_relaxed));
+                    const double busy =
+                        static_cast<double>(lane_busy_us[i].load(
+                            std::memory_order_relaxed)) / 1000.0;
+                    const int64_t ne = lane_experts[i].load(
+                        std::memory_order_relaxed);
+                    std::fprintf(stderr, " gpu%d: 忙 %.0f ms(%.0f%%) %lld 专家",
+                                 i, busy, wall > 0 ? 100.0 * busy / wall : 0.0,
+                                 static_cast<long long>(ne));
                 }
-                std::fprintf(stderr, " cpu=%d\n",
-                             cpu_taken.load(std::memory_order_relaxed));
-                for (int32_t i = 0; i < 8; ++i) {
-                    lane_taken[i].store(0, std::memory_order_relaxed);
-                }
+                std::fprintf(stderr, "\n");
             }
         }
 
