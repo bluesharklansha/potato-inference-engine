@@ -33,7 +33,7 @@ int main(int argc, char** argv) {
     }
     std::printf("vocab = %d\n\n", tok.vocab_size());
 
-    const int32_t ids[] = {1613, 343, 1204, 223, 14, 65, 78, 91, 16,;
+    const int32_t ids[] = {1613, 343, 1204, 223, 14, 65, 78, 91, 16};
     std::printf("%-8s %s\n", "id", "text");
     for (int32_t id : ids) {
         std::string s = tok.decode(std::vector<int32_t>{id});
