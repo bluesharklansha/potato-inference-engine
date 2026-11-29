@@ -1,0 +1,96 @@
+{
+  "version": 2,
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "release-cuda",
+      "inherits": "base",
+      "displayName": "Release + CUDA（架构自动探测本机 GPU）",
+      "description": "默认路线：nvidia-smi 探测 compute_cap；探测不到回退 61;75 并剔除工具链不支持的架构",
+      "cacheVariables": {
+        "DSV41_WITH_CUDA": "ON",
+        "DSV41_CUDA_ARCH": ""
+      }
+    },
+    {
+      "name": "release-cuda-multiarch",
+      "inherits": "base",
+      "displayName": "Release + CUDA（Pascal + Turing 通用二进制）",
+      "description": "一个二进制同时支持 sm_61 / sm_75。需要 CUDA 12.8 或更早；CUDA 13.x 会把 61 剔除并告警",
+      "cacheVariables": {
+        "DSV41_WITH_CUDA": "ON",
+        "DSV41_CUDA_ARCH": "61;75"
+      }
+    },
+    {
+      "name": "release-cpu",
+      "inherits": "base",
+      "displayName": "Release + 纯 CPU（无 CUDA）",
+      "description": "给没有 NVIDIA 卡 / 只想跑 CPU 分区的机器；目前见 docs/RELEASE.md 已知限制",
+      "cacheVariables": {
+        "DSV41_WITH_CUDA": "OFF"
+      }
+    },
+    {
+      "name": "debug",
+      "inherits": "base",
+      "displayName": "Debug + CUDA",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "DSV41_WITH_CUDA": "ON"
+      }
+    },
+    {
+      "name": "release-cuda-vs2022",
+      "displayName": "Release + CUDA（Visual Studio 17 2022 生成器）",
+      "description": "不想先 call vcvars64.bat 时用这条：MSBuild 自己找工具链",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/vs2022",
+      "cacheVariables": {
+        "DSV41_WITH_CUDA": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "release-cuda",
+      "configurePreset": "release-cuda",
+      "description": "只编引擎与自检：dsv41_core / dsv41_cuda / dsv41_test / dsv41_verify / pie_server",
+      "targets": ["dsv41_test", "dsv41_verify", "pie_server"]
+    },
+    {
+      "name": "release-cuda-all",
+      "configurePreset": "release-cuda",
+      "description": "全部目标（含 100+ 诊断工具，慢）"
+    },
+    {
+      "name": "release-cuda-multiarch",
+      "configurePreset": "release-cuda-multiarch",
+      "targets": ["dsv41_test", "dsv41_verify"]
+    },
+    {
+      "name": "release-cpu",
+      "configurePreset": "release-cpu",
+      "targets": ["dsv41_test"]
+    },
+    {
+      "name": "debug",
+      "configurePreset": "debug"
+    },
+    {
+      "name": "release-cuda-vs2022",
+      "configurePreset": "release-cuda-vs2022",
+      "configuration": "Release",
+      "targets": ["dsv41_test", "dsv41_verify", "pie_server"]
+    }
+  ]
+}

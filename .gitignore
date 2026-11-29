@@ -2,16 +2,26 @@
 build/
 out/
 *.obj
+*.o
+*.a
 *.exe
+*.dll
 *.lib
 *.pdb
 *.ilk
 *.exp
+# ninja 的中间文件（若有人把构建目录放到 build/ 之外）
+.ninja_deps
+.ninja_log
+build.ninja
+*.ninja
 
 # CMake
 CMakeCache.txt
 CMakeFiles/
 cmake_install.cmake
+# 用户自己的 preset 覆盖层（CMakePresets.json 本身要入库）
+CMakeUserPresets.json
 
 # 临时 / 日志
 *.log
@@ -19,6 +29,8 @@ cmake_install.cmake
 *.bak
 *.orig
 *.rej
+*.swp
+.cache/
 
 # 模型权重（绝不入库）
 *.gguf
