@@ -128,10 +128,11 @@ $fatal = [ordered]@{
     '本机用户名（C:\Users\<name>）'           = 'C:\\Users\\[A-Za-z0-9._-]+\\'
 }
 
-# WARN 级：设备特定，发布前人工确认
-$warnOnly = [ordered]@{
-    '绝对盘符路径' = '\b[A-Za-z]:\\[A-Za-z0-9]'
-}
+# WARN 级：绝对路径。分两类，语气不同 ——
+#   工具链/SDK 路径是文档里正常的"示例路径"，只需要确认没暴露内网机器名；
+#   其它盘符（F:\... 、D:\data\...）才可能是个人目录/数据盘，需要认真确认。
+$absRx  = '\b[A-Za-z]:\\[A-Za-z0-9_.]|%ProgramFiles(?:\(x86\))?%'
+$toolRx = '(?i)^(?:[A-Za-z]:\\(?:Program Files|VS\b|CUDA\b|Windows Kits)|%ProgramFiles)'
 
 $scanTargets = $tracked | Where-Object { IsText $_ }
 $fatalHits = 0
@@ -164,25 +165,39 @@ foreach ($label in $fatal.Keys) {
     }
 }
 
-foreach ($label in $warnOnly.Keys) {
-    $rx = $warnOnly[$label]
-    $hits = @()
-    foreach ($rel in $scanTargets) {
-        $lines = Get-TextLines $rel
-        for ($i = 0; $i -lt $lines.Count; $i++) {
-            if ($lines[$i] -match $rx) {
-                $hits += [pscustomobject]@{ File = $rel; Line = $i + 1; Text = $lines[$i].Trim() }
+$buckets = [ordered]@{
+    '工具链 / SDK 绝对路径（示例，确认没暴露内网机器名即可）' = @()
+    '其它盘符路径（疑似个人目录 / 数据盘，需认真确认）'       = @()
+}
+foreach ($rel in $scanTargets) {
+    $lines = Get-TextLines $rel
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match $absRx) {
+            $val = [regex]::Match($lines[$i], $absRx).Value
+            # 只看命中点后 40 个字符来分类：$val 本身只有 "D:\V" 这么短，
+            # 靠它区分不了 D:\VS\BuildTools 和 D:\data。
+            $idx = $lines[$i].IndexOf($val)
+            $win = if ($idx -ge 0) { $lines[$i].Substring($idx, [Math]::Min(40, $lines[$i].Length - $idx)) } else { $val }
+            $key = if ($win -match $toolRx) {
+                '工具链 / SDK 绝对路径（示例，确认没暴露内网机器名即可）'
+            } else {
+                '其它盘符路径（疑似个人目录 / 数据盘，需认真确认）'
             }
+            $buckets[$key] += [pscustomobject]@{ File = $rel; Line = $i + 1; Text = $lines[$i].Trim() }
         }
     }
+}
+
+foreach ($label in $buckets.Keys) {
+    $hits = $buckets[$label]
     if ($hits.Count -gt 0) {
-        Warn "$label —— $($hits.Count) 处（设备特定，确认是否有意保留）"
-        $hits | Select-Object -First 8 | ForEach-Object {
+        Warn "$label —— $($hits.Count) 处"
+        $hits | Select-Object -First 6 | ForEach-Object {
             $t = $_.Text
             if ($t.Length -gt 100) { $t = $t.Substring(0, 100) + '…' }
             Write-Host "         $($_.File):$($_.Line)  $t" -ForegroundColor DarkGray
         }
-        if ($hits.Count -gt 8) { Write-Host "         …还有 $($hits.Count - 8) 处" -ForegroundColor DarkGray }
+        if ($hits.Count -gt 6) { Write-Host "         …还有 $($hits.Count - 6) 处" -ForegroundColor DarkGray }
     } else {
         Pass "$label —— 0 处"
     }

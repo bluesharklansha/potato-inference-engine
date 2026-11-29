@@ -107,11 +107,14 @@ cmake --build build
 
 1. **纯 CPU 构建编不过。** 头文件那一层已经解决（`include/cuda/cuda_compat.hpp` 让
    `include/cuda/*.cuh` 在没有 CUDA 头时也能被宿主 `.cpp` 包含），但**源码层还差**：
-   `expert_stream.cpp`(189 处) / `gpu_weights.cpp`(128) / `expert_resident.cpp`(53) /
-   `transformer.cpp`(23) / `moe_forward.cpp`(3) 直接调用 CUDA API，没有包在
-   `#ifdef DSV41_WITH_CUDA` 里；另有 9 个诊断工具包含 `cuda/*.cuh` 后直接调用 kernel。
-   实测 `-k 0` 全量编译：**14 个文件失败**（5 个引擎 + 9 个工具），其余全部通过。
-   **别把 `WITH_CUDA=OFF` 当可用特性。**
+   - 引擎 4 个：`expert_stream.cpp`(~189 处 CUDA API) / `gpu_weights.cpp`(~128) /
+     `expert_resident.cpp`(~53) / `transformer.cpp`(~23)
+   - 工具 10 个：`test_expert_resident` / `test_heat_fill` / `test_iq2_gpu` /
+     `diag_es_breakdown` / `diag_expert_parts` / `diag_expert_speed` / `diag_gemv_bench` /
+     `diag_iq1s_gpu` / `diag_matvec_overhead` / `diag_q5k_check`
+   实测 `-k 0` 全量编译：**14 个文件失败**（4 + 10），其余全部通过。
+   配置阶段会打印一条明确 WARNING 把这份清单和原因写出来。
+   **别把 `WITH_CUDA=OFF` 当可用特性；也不要用 no-op 桩函数糊过去**（编译能过、行为是错的）。
 2. **Windows only。** POSIX 分支写在代码里但从未编译验证。
 3. **必须给 `DSV41_GPUS`。** 不设就是纯 CPU 推理，慢上百倍。变量名是 `GPUS`（复数），
    写成 `DSV41_GPU` 不报错但会被静默忽略。

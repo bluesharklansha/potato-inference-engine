@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(dsv41_engine LANGUAGES CXX)
+project(dsv41_engine VERSION 0.1.0 LANGUAGES CXX)
 
 # AVX2 for host code only.
 #
@@ -19,6 +19,51 @@ endif()
 
 # 构建开关必须在使用前定义（dsv41_core 依赖它决定是否启用 GPU 分支）
 option(DSV41_WITH_CUDA "构建 CUDA 后端" ON)
+
+# ---------------------------------------------------------------------------
+# 纯 CPU 构建（DSV41_WITH_CUDA=OFF）：目前**编不过**。
+#
+# 与其让人在几十条 C1083 / C3861 里自己猜，这里在配置阶段就把话说清楚。
+#
+# 已经解决的部分：
+#   include/cuda/cuda_compat.hpp 让 include/cuda/*.cuh 在没有 CUDA 头时也能被
+#   宿主 .cpp 包含（CUDA ON 时原样转发 <cuda_runtime.h>，零行为变化）。
+#
+# 还没解决的部分：下面这些文件**直接调用 CUDA API** 而没有包 #ifdef。
+#   引擎（4 个）：
+#     src/expert_stream.cpp     cudaMalloc/cudaMemcpy/cudaEvent*/cudaStream* 约 189 处
+#     src/gpu_weights.cpp       cudaGetDeviceProperties/cudaMalloc 等约 128 处
+#     src/expert_resident.cpp   cudaEvent*/cudaMemcpy 等约 53 处
+#     src/transformer.cpp       cudaMemGetInfo/cudaMalloc 等约 23 处
+#   工具（10 个）：
+#     tools/test_expert_resident.cpp  tools/test_heat_fill.cpp  tools/test_iq2_gpu.cpp
+#     tools/diag_es_breakdown.cpp     tools/diag_expert_parts.cpp
+#     tools/diag_expert_speed.cpp     tools/diag_gemv_bench.cpp
+#     tools/diag_iq1s_gpu.cpp         tools/diag_matvec_overhead.cpp
+#     tools/diag_q5k_check.cpp
+#
+# 要真支持纯 CPU 构建，得做其中之一：
+#   (a) 把这些调用点逐个包进 #ifdef DSV41_WITH_CUDA（约 396 处调用点，是个真活）；或
+#   (b) 在存储/流抽象层后面提供**真实的** CPU 实现。
+# 注意：把 cudaMalloc 之类桩成 no-op 返回成功是假实现 —— 编译能过、行为是错的，
+# 不要走那条路。
+# ---------------------------------------------------------------------------
+if(NOT DSV41_WITH_CUDA)
+  message(WARNING
+    "PIE: DSV41_WITH_CUDA=OFF —— 纯 CPU 构建目前不受支持，编译阶段会失败（配置可以过）。\n"
+    "     头文件层已解决（include/cuda/cuda_compat.hpp），剩下的是源码层：14 个文件直接调用 CUDA API 且未包 #ifdef。\n"
+    "       引擎 4 个: src/expert_stream.cpp (~189 处)  src/gpu_weights.cpp (~128)\n"
+    "                  src/expert_resident.cpp (~53)   src/transformer.cpp (~23)\n"
+    "       工具 10 个: tools/test_expert_resident.cpp  tools/test_heat_fill.cpp\n"
+    "                   tools/test_iq2_gpu.cpp         tools/diag_es_breakdown.cpp\n"
+    "                   tools/diag_expert_parts.cpp    tools/diag_expert_speed.cpp\n"
+    "                   tools/diag_gemv_bench.cpp     tools/diag_iq1s_gpu.cpp\n"
+    "                   tools/diag_matvec_overhead.cpp tools/diag_q5k_check.cpp\n"
+    "     要真支持：把这些调用点包进 #ifdef（约 396 处），或在存储/流抽象层提供真实 CPU 实现。\n"
+    "     不要用 no-op 桩函数糊过去 —— 编译能过但行为是错的。\n"
+    "     先按默认 DSV41_WITH_CUDA=ON 构建；详见 docs/RELEASE.md「已知限制」第 1 条。")
+endif()
+
 # ---------------------------------------------------------------------------
 # CUDA 架构
 #

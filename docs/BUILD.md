@@ -147,8 +147,12 @@ cmake --build build                              # 编译失败
 ```
 
 原因：头文件层已经解决（`include/cuda/cuda_compat.hpp` 让 `.cuh` 在没有 CUDA 头时也能被
-宿主 `.cpp` 包含），剩下的是**源码层**：`expert_stream.cpp` / `gpu_weights.cpp` /
-`expert_resident.cpp` / `transformer.cpp` / `moe_forward.cpp` 直接调用 CUDA API 且未包
-`#ifdef DSV41_WITH_CUDA`，另有 9 个诊断工具包含 `cuda/*.cuh` 后直接起 kernel。
-实测 `-k 0` 全量编译：14 个文件失败，其余全部通过。
+宿主 `.cpp` 包含），剩下的是**源码层**：引擎 4 个文件（`expert_stream` / `gpu_weights` /
+`expert_resident` / `transformer`）直接调用 CUDA API 且未包 `#ifdef DSV41_WITH_CUDA`，
+另有 10 个诊断工具包含 `cuda/*.cuh` 后直接起 kernel。
+实测 `-k 0` 全量编译：14 个文件失败，其余全部通过。配置阶段会打印明确 WARNING
+（含文件清单与原因）。
 详见 COMPATIBILITY.md「已知不支持 / 未验证」表。
+
+> **不要**用 no-op 桩函数（把 `cudaMalloc` 之类实现成直接返回成功）让它编过 ——
+> 那是假实现：编译通过、运行行为是错的，比编不过更糟。
