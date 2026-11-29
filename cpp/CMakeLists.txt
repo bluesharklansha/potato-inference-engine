@@ -207,97 +207,169 @@ if(DSV41_WITH_CUDA)
   target_link_libraries(dsv41_core PUBLIC dsv41_cuda)
 endif()
 
-add_executable(dsv41_verify tools/verify.cpp)
-target_link_libraries(dsv41_verify PRIVATE dsv41_core)
+# ---------------------------------------------------------------------------
+# tools/ 下的 target 用这个宏创建
+#
+# 开发仓库有全部诊断工具；公开仓库按需剔除了一部分（例如硬件探测类）。
+# 源文件不存在时跳过该 target，而不是让 configure 直接失败 —— 这样同一个
+# CMakeLists 在两个仓库都能用，不需要各维护一份（踩过：靠两份不同文件，
+# 每次同步都会被覆盖回去）。
+# ---------------------------------------------------------------------------
+function(pie_add_tool name)
+  set(_missing "")
+  foreach(_s IN LISTS ARGN)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_s}")
+      list(APPEND _missing "${_s}")
+    endif()
+  endforeach()
+  if(_missing)
+    message(STATUS "PIE: 跳过 target ${name}（源文件不存在: ${_missing}）")
+    return()
+  endif()
+  add_executable(${name} ${ARGN})
+endfunction()
 
-add_executable(dsv41_test tools/test_core.cpp)
+pie_add_tool(dsv41_verify tools/verify.cpp)
+if(TARGET dsv41_verify)
+target_link_libraries(dsv41_verify PRIVATE dsv41_core)
+endif()
+
+pie_add_tool(dsv41_test tools/test_core.cpp)
+if(TARGET dsv41_test)
 target_link_libraries(dsv41_test PRIVATE dsv41_core)
+endif()
 
 # 真实文件测试：需要外部给出分片路径，不参与 ctest 自动运行
-add_executable(dsv41_load_test tools/test_loader.cpp)
+pie_add_tool(dsv41_load_test tools/test_loader.cpp)
+if(TARGET dsv41_load_test)
 target_link_libraries(dsv41_load_test PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_ops_test tools/test_ops.cpp)
+pie_add_tool(dsv41_ops_test tools/test_ops.cpp)
+if(TARGET dsv41_ops_test)
 target_link_libraries(dsv41_ops_test PRIVATE dsv41_core)
+endif()
 add_test(NAME ops_selftest COMMAND dsv41_ops_test)
 
-add_executable(dsv41_mhc_test tools/test_mhc.cpp)
+pie_add_tool(dsv41_mhc_test tools/test_mhc.cpp)
+if(TARGET dsv41_mhc_test)
 target_link_libraries(dsv41_mhc_test PRIVATE dsv41_core)
+endif()
 add_test(NAME mhc_selftest COMMAND dsv41_mhc_test)
 
-add_executable(dsv41_csa_test tools/test_csa2.cpp)
+pie_add_tool(dsv41_csa_test tools/test_csa2.cpp)
+if(TARGET dsv41_csa_test)
 target_link_libraries(dsv41_csa_test PRIVATE dsv41_core)
+endif()
 add_test(NAME csa_selftest COMMAND dsv41_csa_test)
 
-add_executable(dsv41_pipeline_test tools/test_pipeline.cpp)
+pie_add_tool(dsv41_pipeline_test tools/test_pipeline.cpp)
+if(TARGET dsv41_pipeline_test)
 target_link_libraries(dsv41_pipeline_test PRIVATE dsv41_core)
+endif()
 add_test(NAME pipeline_selftest COMMAND dsv41_pipeline_test)
 
-add_executable(dsv41_sched_test tools/test_scheduler.cpp)
+pie_add_tool(dsv41_sched_test tools/test_scheduler.cpp)
+if(TARGET dsv41_sched_test)
 target_link_libraries(dsv41_sched_test PRIVATE dsv41_core)
+endif()
 add_test(NAME sched_selftest COMMAND dsv41_sched_test)
 
-add_executable(dsv41_dequant_test tools/test_dequant.cpp)
+pie_add_tool(dsv41_dequant_test tools/test_dequant.cpp)
+if(TARGET dsv41_dequant_test)
 target_link_libraries(dsv41_dequant_test PRIVATE dsv41_core)
+endif()
 add_test(NAME dequant_selftest COMMAND dsv41_dequant_test)
 
-add_executable(dsv41_linear_test tools/test_linear.cpp)
+pie_add_tool(dsv41_linear_test tools/test_linear.cpp)
+if(TARGET dsv41_linear_test)
 target_link_libraries(dsv41_linear_test PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_kvc_test tools/test_kv_cache.cpp)
+pie_add_tool(dsv41_kvc_test tools/test_kv_cache.cpp)
+if(TARGET dsv41_kvc_test)
 target_link_libraries(dsv41_kvc_test PRIVATE dsv41_core)
+endif()
 add_test(NAME kvc_selftest COMMAND dsv41_kvc_test)
 
-add_executable(dsv41_fp8_test tools/test_fp8.cpp)
+pie_add_tool(dsv41_fp8_test tools/test_fp8.cpp)
+if(TARGET dsv41_fp8_test)
 target_link_libraries(dsv41_fp8_test PRIVATE dsv41_core)
+endif()
 add_test(NAME fp8_selftest COMMAND dsv41_fp8_test)
 
-add_executable(dsv41_sharded_test tools/test_sharded.cpp)
+pie_add_tool(dsv41_sharded_test tools/test_sharded.cpp)
+if(TARGET dsv41_sharded_test)
 target_link_libraries(dsv41_sharded_test PRIVATE dsv41_core)
+endif()
 add_test(NAME sharded_selftest COMMAND dsv41_sharded_test)
 
-add_executable(dsv41_spec_test tools/test_spec_decode.cpp)
+pie_add_tool(dsv41_spec_test tools/test_spec_decode.cpp)
+if(TARGET dsv41_spec_test)
 target_link_libraries(dsv41_spec_test PRIVATE dsv41_core)
+endif()
 
 # 投机生成：纯逻辑部分秒级；给分片路径后跑真实模型（很慢，不入 ctest）
-add_executable(dsv41_specgen_test tools/test_spec_generate.cpp)
+pie_add_tool(dsv41_specgen_test tools/test_spec_generate.cpp)
+if(TARGET dsv41_specgen_test)
 target_link_libraries(dsv41_specgen_test PRIVATE dsv41_core)
+endif()
 
 # 分阶段诊断：定位 spec_generate 崩在哪一步（--stage 0/1/2）
-add_executable(dsv41_specgen_probe tools/probe_spec_generate.cpp)
+pie_add_tool(dsv41_specgen_probe tools/probe_spec_generate.cpp)
+if(TARGET dsv41_specgen_probe)
 target_link_libraries(dsv41_specgen_probe PRIVATE dsv41_core)
+endif()
 
 # 预算/窗口边界的纯逻辑测试：不需要模型，毫秒级，可进 ctest
-add_executable(dsv41_specbudget_test tools/test_spec_budget.cpp)
+pie_add_tool(dsv41_specbudget_test tools/test_spec_budget.cpp)
+if(TARGET dsv41_specbudget_test)
 target_link_libraries(dsv41_specbudget_test PRIVATE dsv41_core)
+endif()
 add_test(NAME specbudget_selftest COMMAND dsv41_specbudget_test)
 
-add_executable(dsv41_engram_fwd_test tools/test_engram_forward.cpp)
+pie_add_tool(dsv41_engram_fwd_test tools/test_engram_forward.cpp)
+if(TARGET dsv41_engram_fwd_test)
 target_link_libraries(dsv41_engram_fwd_test PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_prefill_test tools/test_prefill.cpp)
+pie_add_tool(dsv41_prefill_test tools/test_prefill.cpp)
+if(TARGET dsv41_prefill_test)
 target_link_libraries(dsv41_prefill_test PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_compress_test tools/test_compress.cpp)
+pie_add_tool(dsv41_compress_test tools/test_compress.cpp)
+if(TARGET dsv41_compress_test)
 target_link_libraries(dsv41_compress_test PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_attn_test tools/test_attn.cpp)
+pie_add_tool(dsv41_attn_test tools/test_attn.cpp)
+if(TARGET dsv41_attn_test)
 target_link_libraries(dsv41_attn_test PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_moe_test tools/test_moe_forward.cpp)
+pie_add_tool(dsv41_moe_test tools/test_moe_forward.cpp)
+if(TARGET dsv41_moe_test)
 target_link_libraries(dsv41_moe_test PRIVATE dsv41_core)
+endif()
 
 # 端到端：需要真实 GGUF，极慢，不加入 ctest
-add_executable(dsv41_e2e_test tools/test_e2e.cpp)
+pie_add_tool(dsv41_e2e_test tools/test_e2e.cpp)
+if(TARGET dsv41_e2e_test)
 target_link_libraries(dsv41_e2e_test PRIVATE dsv41_core)
+endif()
 
 # engram 哈希需要真实 GGUF 的元数据数组，外部传路径
-add_executable(dsv41_engram_test tools/test_engram_hash.cpp)
+pie_add_tool(dsv41_engram_test tools/test_engram_hash.cpp)
+if(TARGET dsv41_engram_test)
 target_link_libraries(dsv41_engram_test PRIVATE dsv41_core)
+endif()
 
 # 真实元数据测试：需要外部给出分片路径
-add_executable(dsv41_meta_test tools/test_real_meta.cpp)
+pie_add_tool(dsv41_meta_test tools/test_real_meta.cpp)
+if(TARGET dsv41_meta_test)
 target_link_libraries(dsv41_meta_test PRIVATE dsv41_core)
+endif()
 
 enable_testing()
 add_test(NAME core_selftest COMMAND dsv41_test)
@@ -333,294 +405,468 @@ if(DSV41_WITH_CUDA)
     CUDA_STANDARD 17
   )
 
-  add_executable(dsv41_cuda_test tools/test_cuda.cpp)
+  pie_add_tool(dsv41_cuda_test tools/test_cuda.cpp)
+  if(TARGET dsv41_cuda_test)
   target_link_libraries(dsv41_cuda_test PRIVATE dsv41_cuda)
   set_target_properties(dsv41_cuda_test PROPERTIES CUDA_ARCHITECTURES "${DSV41_CUDA_ARCH}")
+  endif()
 
-  add_executable(dsv41_mover_test tools/test_mover.cpp)
+  pie_add_tool(dsv41_mover_test tools/test_mover.cpp)
+  if(TARGET dsv41_mover_test)
   target_link_libraries(dsv41_mover_test PRIVATE dsv41_cuda)
   set_target_properties(dsv41_mover_test PROPERTIES CUDA_ARCHITECTURES "${DSV41_CUDA_ARCH}")
+  endif()
   add_test(NAME mover_selftest COMMAND dsv41_mover_test)
 
-  add_executable(dsv41_gpu_store_test tools/test_gpu_store.cpp)
+  pie_add_tool(dsv41_gpu_store_test tools/test_gpu_store.cpp)
+  if(TARGET dsv41_gpu_store_test)
   target_link_libraries(dsv41_gpu_store_test PRIVATE dsv41_core dsv41_cuda)
   set_target_properties(dsv41_gpu_store_test PROPERTIES CUDA_ARCHITECTURES "${DSV41_CUDA_ARCH}")
+  endif()
 
-  add_executable(dsv41_qk_test tools/test_gemv_qk.cpp)
+  pie_add_tool(dsv41_qk_test tools/test_gemv_qk.cpp)
+  if(TARGET dsv41_qk_test)
   target_link_libraries(dsv41_qk_test PRIVATE dsv41_core dsv41_cuda)
   set_target_properties(dsv41_qk_test PROPERTIES CUDA_ARCHITECTURES "${DSV41_CUDA_ARCH}")
+  endif()
 
   # GEMV 独立基准：Q6_K / Q5_K / Q8_0 / IQ1_S，合成权重，不依赖 GGUF，
   # 直接调引擎的 dispatch 入口，所以测的就是引擎实际走的路径。
   # 目标名加 _cu 后缀：已有的 diag_gemv_bench(tools/diag_gemv_bench.cpp)
   # 需要真实 GGUF，两者不是一回事，CMake 也不允许同名目标。
-  add_executable(diag_gemv_bench_cu tools/diag_gemv_bench.cu)
+  pie_add_tool(diag_gemv_bench_cu tools/diag_gemv_bench.cu)
+  if(TARGET diag_gemv_bench_cu)
   target_link_libraries(diag_gemv_bench_cu PRIVATE dsv41_cuda)
   set_target_properties(diag_gemv_bench_cu PROPERTIES
     CUDA_ARCHITECTURES "${DSV41_CUDA_ARCH}")
+  endif()
 endif()
 
 # 部分验证：只需 part1+part2，验证可加载层的前向链路
-add_executable(diag_partial tools/diag_partial.cpp)
+pie_add_tool(diag_partial tools/diag_partial.cpp)
+if(TARGET diag_partial)
 target_link_libraries(diag_partial PRIVATE dsv41_core)
+endif()
 # ---------------------------------------------------------------------------
 # 诊断工具：不属于产品，只用于性能与正确性验证
 # ---------------------------------------------------------------------------
-add_executable(diag_gpu_compare tools/diag_gpu_compare.cpp)
+pie_add_tool(diag_gpu_compare tools/diag_gpu_compare.cpp)
+if(TARGET diag_gpu_compare)
 target_link_libraries(diag_gpu_compare PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_matvec_speed tools/diag_matvec_speed.cpp)
+pie_add_tool(diag_matvec_speed tools/diag_matvec_speed.cpp)
+if(TARGET diag_matvec_speed)
 target_link_libraries(diag_matvec_speed PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_expert_speed tools/diag_expert_speed.cpp)
+pie_add_tool(diag_expert_speed tools/diag_expert_speed.cpp)
+if(TARGET diag_expert_speed)
 target_link_libraries(diag_expert_speed PRIVATE dsv41_core)
+endif()
 
 
 
-add_executable(diag_es_breakdown tools/diag_es_breakdown.cpp)
+pie_add_tool(diag_es_breakdown tools/diag_es_breakdown.cpp)
+if(TARGET diag_es_breakdown)
 target_link_libraries(diag_es_breakdown PRIVATE dsv41_core)
-add_executable(diag_valid tools/diag_valid.cpp)
+endif()
+pie_add_tool(diag_valid tools/diag_valid.cpp)
+if(TARGET diag_valid)
 target_link_libraries(diag_valid PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_stage tools/diag_stage.cpp)
+pie_add_tool(diag_stage tools/diag_stage.cpp)
+if(TARGET diag_stage)
 target_link_libraries(diag_stage PRIVATE dsv41_core)
+endif()
 
 
-add_executable(diag_all_layers tools/diag_all_layers.cpp)
+pie_add_tool(diag_all_layers tools/diag_all_layers.cpp)
+if(TARGET diag_all_layers)
 target_link_libraries(diag_all_layers PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_iq2_test tools/test_iq2_gpu.cpp)
+pie_add_tool(dsv41_iq2_test tools/test_iq2_gpu.cpp)
+if(TARGET dsv41_iq2_test)
 target_link_libraries(dsv41_iq2_test PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_tiering tools/diag_tiering.cpp)
+pie_add_tool(diag_tiering tools/diag_tiering.cpp)
+if(TARGET diag_tiering)
 target_link_libraries(diag_tiering PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_engram_real_test tools/test_engram_real.cpp)
+pie_add_tool(dsv41_engram_real_test tools/test_engram_real.cpp)
+if(TARGET dsv41_engram_real_test)
 target_link_libraries(dsv41_engram_real_test PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_engram_cost tools/diag_engram_cost.cpp)
+pie_add_tool(diag_engram_cost tools/diag_engram_cost.cpp)
+if(TARGET diag_engram_cost)
 target_link_libraries(diag_engram_cost PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_engram_effect tools/diag_engram_effect.cpp)
+pie_add_tool(diag_engram_effect tools/diag_engram_effect.cpp)
+if(TARGET diag_engram_effect)
 target_link_libraries(diag_engram_effect PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_shards tools/diag_shards.cpp)
+pie_add_tool(diag_shards tools/diag_shards.cpp)
+if(TARGET diag_shards)
 target_link_libraries(diag_shards PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_engram_wkv tools/diag_engram_wkv.cpp)
+pie_add_tool(diag_engram_wkv tools/diag_engram_wkv.cpp)
+if(TARGET diag_engram_wkv)
 target_link_libraries(diag_engram_wkv PRIVATE dsv41_core)
-add_executable(diag_engram_gate tools/diag_engram_gate.cpp)
+endif()
+pie_add_tool(diag_engram_gate tools/diag_engram_gate.cpp)
+if(TARGET diag_engram_gate)
 target_link_libraries(diag_engram_gate PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_engram_calib tools/diag_engram_calib.cpp)
+pie_add_tool(diag_engram_calib tools/diag_engram_calib.cpp)
+if(TARGET diag_engram_calib)
 target_link_libraries(diag_engram_calib PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_engram_rstd tools/diag_engram_rstd.cpp)
+pie_add_tool(diag_engram_rstd tools/diag_engram_rstd.cpp)
+if(TARGET diag_engram_rstd)
 target_link_libraries(diag_engram_rstd PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_gsq_test tools/test_gsq.cpp)
+pie_add_tool(dsv41_gsq_test tools/test_gsq.cpp)
+if(TARGET dsv41_gsq_test)
 target_link_libraries(dsv41_gsq_test PRIVATE dsv41_core)
-add_executable(dsv41_q20_test tools/test_q2_0.cpp)
+endif()
+pie_add_tool(dsv41_q20_test tools/test_q2_0.cpp)
+if(TARGET dsv41_q20_test)
 target_link_libraries(dsv41_q20_test PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_iqgsq_test tools/test_iq_gsq.cpp)
+pie_add_tool(dsv41_iqgsq_test tools/test_iq_gsq.cpp)
+if(TARGET dsv41_iqgsq_test)
 target_link_libraries(dsv41_iqgsq_test PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_enmeta_test tools/test_engram_meta.cpp)
+pie_add_tool(dsv41_enmeta_test tools/test_engram_meta.cpp)
+if(TARGET dsv41_enmeta_test)
 target_link_libraries(dsv41_enmeta_test PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_mxfp4_test tools/test_mxfp4.cpp)
+pie_add_tool(dsv41_mxfp4_test tools/test_mxfp4.cpp)
+if(TARGET dsv41_mxfp4_test)
 target_link_libraries(dsv41_mxfp4_test PRIVATE dsv41_core)
+endif()
 
 
-add_executable(diag_token_text tools/diag_token_text.cpp)
+pie_add_tool(diag_token_text tools/diag_token_text.cpp)
+if(TARGET diag_token_text)
 target_link_libraries(diag_token_text PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_attn_sink tools/diag_attn_sink.cpp)
+pie_add_tool(diag_attn_sink tools/diag_attn_sink.cpp)
+if(TARGET diag_attn_sink)
 target_link_libraries(diag_attn_sink PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_numa tools/diag_numa.cpp)
+pie_add_tool(diag_numa tools/diag_numa.cpp)
+if(TARGET diag_numa)
 target_link_libraries(diag_numa PRIVATE dsv41_cuda)
+endif()
 
-add_executable(diag_iq1s_dump tools/diag_iq1s_dump.cpp)
+pie_add_tool(diag_iq1s_dump tools/diag_iq1s_dump.cpp)
+if(TARGET diag_iq1s_dump)
 target_link_libraries(diag_iq1s_dump PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_attn_context tools/diag_attn_context.cpp)
+pie_add_tool(diag_attn_context tools/diag_attn_context.cpp)
+if(TARGET diag_attn_context)
 target_link_libraries(diag_attn_context PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_logits_shape tools/diag_logits_shape.cpp)
+pie_add_tool(diag_logits_shape tools/diag_logits_shape.cpp)
+if(TARGET diag_logits_shape)
 target_link_libraries(diag_logits_shape PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_output_chain tools/diag_output_chain.cpp)
+pie_add_tool(diag_output_chain tools/diag_output_chain.cpp)
+if(TARGET diag_output_chain)
 target_link_libraries(diag_output_chain PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_f2h tools/diag_f2h.cpp)
+pie_add_tool(diag_f2h tools/diag_f2h.cpp)
+if(TARGET diag_f2h)
 target_link_libraries(diag_f2h PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_kv_quant tools/diag_kv_quant.cpp)
+pie_add_tool(diag_kv_quant tools/diag_kv_quant.cpp)
+if(TARGET diag_kv_quant)
 target_link_libraries(diag_kv_quant PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_dispatch_check tools/diag_dispatch_check.cpp)
+pie_add_tool(diag_dispatch_check tools/diag_dispatch_check.cpp)
+if(TARGET diag_dispatch_check)
 target_link_libraries(diag_dispatch_check PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_iq1s_fused tools/diag_iq1s_fused.cpp)
+pie_add_tool(diag_iq1s_fused tools/diag_iq1s_fused.cpp)
+if(TARGET diag_iq1s_fused)
 target_link_libraries(diag_iq1s_fused PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_cpu_stream tools/diag_cpu_stream.cpp)
+pie_add_tool(diag_cpu_stream tools/diag_cpu_stream.cpp)
+if(TARGET diag_cpu_stream)
 target_link_libraries(diag_cpu_stream PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_warmup tools/diag_warmup.cpp)
+pie_add_tool(diag_warmup tools/diag_warmup.cpp)
+if(TARGET diag_warmup)
 target_link_libraries(diag_warmup PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_planner tools/diag_planner.cpp)
+pie_add_tool(diag_planner tools/diag_planner.cpp)
+if(TARGET diag_planner)
 target_link_libraries(diag_planner PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_layer_matrix tools/diag_layer_matrix.cpp)
+pie_add_tool(diag_layer_matrix tools/diag_layer_matrix.cpp)
+if(TARGET diag_layer_matrix)
 target_link_libraries(diag_layer_matrix PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_embed tools/diag_embed.cpp)
+pie_add_tool(diag_embed tools/diag_embed.cpp)
+if(TARGET diag_embed)
 target_link_libraries(diag_embed PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_iq3xxs_check tools/diag_iq3xxs_check.cpp)
+pie_add_tool(diag_iq3xxs_check tools/diag_iq3xxs_check.cpp)
+if(TARGET diag_iq3xxs_check)
 target_link_libraries(diag_iq3xxs_check PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_iq1s_valuerange tools/diag_iq1s_valuerange.cpp)
+pie_add_tool(diag_iq1s_valuerange tools/diag_iq1s_valuerange.cpp)
+if(TARGET diag_iq1s_valuerange)
 target_link_libraries(diag_iq1s_valuerange PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_iq1s_block tools/diag_iq1s_block.cpp)
+pie_add_tool(diag_iq1s_block tools/diag_iq1s_block.cpp)
+if(TARGET diag_iq1s_block)
 target_link_libraries(diag_iq1s_block PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_iq1s_vs_official tools/diag_iq1s_vs_official.cpp)
+pie_add_tool(diag_iq1s_vs_official tools/diag_iq1s_vs_official.cpp)
+if(TARGET diag_iq1s_vs_official)
 target_link_libraries(diag_iq1s_vs_official PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_hc_cols tools/diag_hc_cols.cpp)
+pie_add_tool(diag_hc_cols tools/diag_hc_cols.cpp)
+if(TARGET diag_hc_cols)
 target_link_libraries(diag_hc_cols PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_hc_fn tools/diag_hc_fn.cpp)
+pie_add_tool(diag_hc_fn tools/diag_hc_fn.cpp)
+if(TARGET diag_hc_fn)
 target_link_libraries(diag_hc_fn PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_breakdown tools/diag_breakdown.cpp)
+pie_add_tool(diag_breakdown tools/diag_breakdown.cpp)
+if(TARGET diag_breakdown)
 target_link_libraries(diag_breakdown PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_ecache_test tools/test_expert_cache.cpp)
+pie_add_tool(dsv41_ecache_test tools/test_expert_cache.cpp)
+if(TARGET dsv41_ecache_test)
 target_link_libraries(dsv41_ecache_test PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_eres_test tools/test_expert_resident.cpp)
+pie_add_tool(dsv41_eres_test tools/test_expert_resident.cpp)
+if(TARGET dsv41_eres_test)
 target_link_libraries(dsv41_eres_test PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_rest tools/diag_rest.cpp)
+pie_add_tool(diag_rest tools/diag_rest.cpp)
+if(TARGET diag_rest)
 target_link_libraries(diag_rest PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_profile tools/diag_profile.cpp)
+pie_add_tool(diag_profile tools/diag_profile.cpp)
+if(TARGET diag_profile)
 target_link_libraries(diag_profile PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_route tools/diag_route.cpp)
+pie_add_tool(diag_route tools/diag_route.cpp)
+if(TARGET diag_route)
 target_link_libraries(diag_route PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_gemv_bench tools/diag_gemv_bench.cpp)
+pie_add_tool(diag_gemv_bench tools/diag_gemv_bench.cpp)
+if(TARGET diag_gemv_bench)
 target_link_libraries(diag_gemv_bench PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_q6kstrat_test tools/test_q6k_strategy.cu)
+pie_add_tool(dsv41_q6kstrat_test tools/test_q6k_strategy.cu)
+if(TARGET dsv41_q6kstrat_test)
 target_link_libraries(dsv41_q6kstrat_test PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_pcie tools/diag_pcie.cpp)
+pie_add_tool(diag_pcie tools/diag_pcie.cpp)
+if(TARGET diag_pcie)
 target_link_libraries(diag_pcie PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_expert_parts tools/diag_expert_parts.cpp)
+pie_add_tool(diag_expert_parts tools/diag_expert_parts.cpp)
+if(TARGET diag_expert_parts)
 target_link_libraries(diag_expert_parts PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_matvec_overhead tools/diag_matvec_overhead.cpp)
+pie_add_tool(diag_matvec_overhead tools/diag_matvec_overhead.cpp)
+if(TARGET diag_matvec_overhead)
 target_link_libraries(diag_matvec_overhead PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_shared_expert tools/diag_shared_expert.cpp)
+pie_add_tool(diag_shared_expert tools/diag_shared_expert.cpp)
+if(TARGET diag_shared_expert)
 target_link_libraries(diag_shared_expert PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_contention tools/diag_contention.cpp)
+pie_add_tool(diag_contention tools/diag_contention.cpp)
+if(TARGET diag_contention)
 target_link_libraries(diag_contention PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_dual_test tools/test_dual_unit.cpp)
+pie_add_tool(dsv41_dual_test tools/test_dual_unit.cpp)
+if(TARGET dsv41_dual_test)
 target_link_libraries(dsv41_dual_test PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_rolesplit_test tools/test_role_split.cpp)
+pie_add_tool(dsv41_rolesplit_test tools/test_role_split.cpp)
+if(TARGET dsv41_rolesplit_test)
 target_link_libraries(dsv41_rolesplit_test PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_heatfill_test tools/test_heat_fill.cpp)
+pie_add_tool(dsv41_heatfill_test tools/test_heat_fill.cpp)
+if(TARGET dsv41_heatfill_test)
 target_link_libraries(dsv41_heatfill_test PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_attn_parts tools/diag_attn_parts.cpp)
+pie_add_tool(diag_attn_parts tools/diag_attn_parts.cpp)
+if(TARGET diag_attn_parts)
 target_link_libraries(diag_attn_parts PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_tensorcore tools/diag_tensorcore.cu)
+pie_add_tool(diag_tensorcore tools/diag_tensorcore.cu)
+if(TARGET diag_tensorcore)
 set_target_properties(diag_tensorcore PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
 target_link_libraries(diag_tensorcore PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_tc2 tools/diag_tc2.cu)
+pie_add_tool(diag_tc2 tools/diag_tc2.cu)
+if(TARGET diag_tc2)
 target_link_libraries(diag_tc2 PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_determinism tools/diag_determinism.cpp)
+pie_add_tool(diag_determinism tools/diag_determinism.cpp)
+if(TARGET diag_determinism)
 target_link_libraries(diag_determinism PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_dual_pcie tools/diag_dual_pcie.cu)
+pie_add_tool(diag_dual_pcie tools/diag_dual_pcie.cu)
+if(TARGET diag_dual_pcie)
 target_link_libraries(diag_dual_pcie PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_multi_dev tools/diag_multi_dev.cu)
+pie_add_tool(diag_multi_dev tools/diag_multi_dev.cu)
+if(TARGET diag_multi_dev)
 target_link_libraries(diag_multi_dev PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_tc_gemv tools/diag_tc_gemv.cu)
+pie_add_tool(diag_tc_gemv tools/diag_tc_gemv.cu)
+if(TARGET diag_tc_gemv)
 target_link_libraries(diag_tc_gemv PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_h2d_pinned tools/diag_h2d_pinned.cu)
+pie_add_tool(diag_h2d_pinned tools/diag_h2d_pinned.cu)
+if(TARGET diag_h2d_pinned)
 target_link_libraries(diag_h2d_pinned PRIVATE dsv41_cuda)
+endif()
 
-add_executable(diag_h2d_small tools/diag_h2d_small.cu)
+pie_add_tool(diag_h2d_small tools/diag_h2d_small.cu)
+if(TARGET diag_h2d_small)
 target_link_libraries(diag_h2d_small PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_st_test tools/test_safetensors.cpp)
+pie_add_tool(dsv41_st_test tools/test_safetensors.cpp)
+if(TARGET dsv41_st_test)
 target_link_libraries(dsv41_st_test PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_dsmeta_test tools/test_dspark_meta.cpp)
+pie_add_tool(dsv41_dsmeta_test tools/test_dspark_meta.cpp)
+if(TARGET dsv41_dsmeta_test)
 target_link_libraries(dsv41_dsmeta_test PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_clock_mode tools/diag_clock_mode.cu)
+pie_add_tool(diag_clock_mode tools/diag_clock_mode.cu)
+if(TARGET diag_clock_mode)
 target_link_libraries(diag_clock_mode PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_clock_memcpy tools/diag_clock_memcpy.cu)
+pie_add_tool(diag_clock_memcpy tools/diag_clock_memcpy.cu)
+if(TARGET diag_clock_memcpy)
 target_link_libraries(diag_clock_memcpy PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_clock_malloc tools/diag_clock_malloc.cu)
+pie_add_tool(diag_clock_malloc tools/diag_clock_malloc.cu)
+if(TARGET diag_clock_malloc)
 target_link_libraries(diag_clock_malloc PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_clock_highmem tools/diag_clock_highmem.cu)
+pie_add_tool(diag_clock_highmem tools/diag_clock_highmem.cu)
+if(TARGET diag_clock_highmem)
 target_link_libraries(diag_clock_highmem PRIVATE dsv41_core)
+endif()
 
-add_executable(dsv41_q6k_mr_test tools/test_q6k_multirow.cu)
+pie_add_tool(dsv41_q6k_mr_test tools/test_q6k_multirow.cu)
+if(TARGET dsv41_q6k_mr_test)
 target_link_libraries(dsv41_q6k_mr_test PRIVATE dsv41_cuda)
+endif()
 
-add_executable(diag_iq1s_verify tools/diag_iq1s_verify.cu)
+pie_add_tool(diag_iq1s_verify tools/diag_iq1s_verify.cu)
+if(TARGET diag_iq1s_verify)
 target_link_libraries(diag_iq1s_verify PRIVATE dsv41_cuda)
+endif()
 
 # IQ1_S 三路对照：CPU 参考 / CPU 融合 / GPU，用真实 GGUF 权重
-add_executable(diag_iq1s_gpu tools/diag_iq1s_gpu.cpp)
+pie_add_tool(diag_iq1s_gpu tools/diag_iq1s_gpu.cpp)
+if(TARGET diag_iq1s_gpu)
 target_link_libraries(diag_iq1s_gpu PRIVATE dsv41_core)
+endif()
 
-add_executable(diag_tensor_shape tools/diag_tensor_shape.cpp)
+pie_add_tool(diag_tensor_shape tools/diag_tensor_shape.cpp)
+if(TARGET diag_tensor_shape)
 target_link_libraries(diag_tensor_shape PRIVATE dsv41_core)
+endif()
 
 # ---------------------------------------------------------------------------
 # 路由归因基准（独立 main）：拆 moe_route_ms，并实测各优化候选
 # ---------------------------------------------------------------------------
-add_executable(diag_route_bench tools/diag_route_bench.cpp)
+pie_add_tool(diag_route_bench tools/diag_route_bench.cpp)
+if(TARGET diag_route_bench)
 target_link_libraries(diag_route_bench PRIVATE dsv41_core)
+endif()
 
 # ---------------------------------------------------------------------------
 # IQ1_S GEMV 基准：旧 warp kernel 基线 / (WPR,R) tile 网格 / 逐元素数值比对
 # 需要 CUDA 后端，所以放在 if 里（上面那份 CUDA 段在文件中部，这里追加不冲突）
 # ---------------------------------------------------------------------------
 if(DSV41_WITH_CUDA)
-  add_executable(diag_iq1s_bench tools/diag_iq1s_bench.cu)
+  pie_add_tool(diag_iq1s_bench tools/diag_iq1s_bench.cu)
+  if(TARGET diag_iq1s_bench)
   target_link_libraries(diag_iq1s_bench PRIVATE dsv41_cuda)
   set_target_properties(diag_iq1s_bench PROPERTIES
     CUDA_ARCHITECTURES "${DSV41_CUDA_ARCH}")
+  endif()
 endif()
 
 # ===========================================================================
@@ -648,33 +894,47 @@ endif()
 # diag_iq1s_smoke     : IQ1_S GEMV 冒烟（全合成显存，不依赖 GGUF）。
 # ===========================================================================
 if(DSV41_WITH_CUDA)
-  add_executable(diag_expert_h2d tools/diag_expert_h2d.cpp)
+  pie_add_tool(diag_expert_h2d tools/diag_expert_h2d.cpp)
+  if(TARGET diag_expert_h2d)
   target_link_libraries(diag_expert_h2d PRIVATE CUDA::cudart)
+  endif()
 
-  add_executable(diag_moe_struct tools/diag_moe_struct.cpp)
+  pie_add_tool(diag_moe_struct tools/diag_moe_struct.cpp)
+  if(TARGET diag_moe_struct)
   target_link_libraries(diag_moe_struct PRIVATE CUDA::cudart)
+  endif()
 
-  add_executable(diag_iq1s_smoke tools/diag_iq1s_smoke.cpp)
+  pie_add_tool(diag_iq1s_smoke tools/diag_iq1s_smoke.cpp)
+  if(TARGET diag_iq1s_smoke)
   target_link_libraries(diag_iq1s_smoke PRIVATE dsv41_cuda)
+  endif()
 
-  add_executable(diag_iq1s_gridcheck tools/diag_iq1s_gridcheck.cu)
+  pie_add_tool(diag_iq1s_gridcheck tools/diag_iq1s_gridcheck.cu)
+  if(TARGET diag_iq1s_gridcheck)
   target_include_directories(diag_iq1s_gridcheck PRIVATE src/cuda)
   target_link_libraries(diag_iq1s_gridcheck PRIVATE CUDA::cudart)
   set_target_properties(diag_iq1s_gridcheck PROPERTIES
     CUDA_ARCHITECTURES "${DSV41_CUDA_ARCH}")
+  endif()
 endif()
 
 # --- diag_moe_bench：MoE 低方差基准（固定 6 专家反复跑，页全热）---
-add_executable(diag_moe_bench tools/diag_moe_bench.cpp)
+pie_add_tool(diag_moe_bench tools/diag_moe_bench.cpp)
+if(TARGET diag_moe_bench)
 target_link_libraries(diag_moe_bench PRIVATE dsv41_core dsv41_cuda cudart)
+endif()
 
 # --- diag_engram_rt: engram lookup RT Core feasibility (GGUF inventory / access pattern / PCIe math) ---
-add_executable(diag_engram_rt tools/diag_engram_rt.cpp)
+pie_add_tool(diag_engram_rt tools/diag_engram_rt.cpp)
+if(TARGET diag_engram_rt)
 target_link_libraries(diag_engram_rt PRIVATE dsv41_core)
+endif()
 
 # --- diag_engram_rt_gpu: lower bound if engram were offloaded (launch overhead / H2D / resident gather) ---
-add_executable(diag_engram_rt_gpu tools/diag_engram_rt_gpu.cu)
+pie_add_tool(diag_engram_rt_gpu tools/diag_engram_rt_gpu.cu)
+if(TARGET diag_engram_rt_gpu)
 target_link_libraries(diag_engram_rt_gpu PRIVATE dsv41_core dsv41_cuda cudart)
+endif()
 
 # ===========================================================================
 # IQ2_XS / IQ2_S / IQ3_XXS 的 GPU GEMV（追加，不改上面的 add_library 块）
@@ -688,10 +948,12 @@ if(DSV41_WITH_CUDA)
   # 单元测试：真实 GGUF 权重 + CPU 反量化（dequant.cpp）作真值
   #   IQ2_XS (17) / IQ2_S (22) / IQ3_XXS (18)
   #   GEMV 与「反量化 + double 点积」的 L2 相对误差应 < 1e-6
-  add_executable(dsv41_iq2xs_test tools/test_iq2xs_gpu.cpp)
+  pie_add_tool(dsv41_iq2xs_test tools/test_iq2xs_gpu.cpp)
+  if(TARGET dsv41_iq2xs_test)
   target_link_libraries(dsv41_iq2xs_test PRIVATE dsv41_core dsv41_cuda)
   set_target_properties(dsv41_iq2xs_test PROPERTIES
     CUDA_ARCHITECTURES "${DSV41_CUDA_ARCH}")
+  endif()
 endif()
 
 # ===========================================================================
@@ -701,8 +963,10 @@ endif()
 # 覆盖 Q5_K(13) / Q6_K(14) / BF16(30) / IQ4_NL(20)，并检查 engram 哈希
 # 元数据的自洽性与每层行号落在哪张表。
 # ===========================================================================
-add_executable(diag_q5k_check tools/diag_q5k_check.cpp)
+pie_add_tool(diag_q5k_check tools/diag_q5k_check.cpp)
+if(TARGET diag_q5k_check)
 target_link_libraries(diag_q5k_check PRIVATE dsv41_core)
+endif()
 if(DSV41_WITH_CUDA)
   target_link_libraries(diag_q5k_check PRIVATE dsv41_cuda)
 endif()
@@ -733,16 +997,22 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../webui")
 endif()
 
 # --- diag_cpu_prefetch：通用反量化路径的预取有效性 + 瓶颈判定 ---
-add_executable(diag_cpu_prefetch tools/diag_cpu_prefetch.cpp)
+pie_add_tool(diag_cpu_prefetch tools/diag_cpu_prefetch.cpp)
+if(TARGET diag_cpu_prefetch)
 target_link_libraries(diag_cpu_prefetch PRIVATE dsv41_core)
+endif()
 
-add_executable(test_cpu_pool tools/test_cpu_pool.cpp)
+pie_add_tool(test_cpu_pool tools/test_cpu_pool.cpp)
+if(TARGET test_cpu_pool)
 target_link_libraries(test_cpu_pool PRIVATE dsv41_core)
+endif()
 
 # --- diag_h2d_stage：mmap 直搬 vs 先 memcpy 到 pinned 再搬 ---
 if(DSV41_WITH_CUDA)
-  add_executable(diag_h2d_stage tools/diag_h2d_stage.cu)
+  pie_add_tool(diag_h2d_stage tools/diag_h2d_stage.cu)
+  if(TARGET diag_h2d_stage)
   target_link_libraries(diag_h2d_stage PRIVATE dsv41_core)
   set_target_properties(diag_h2d_stage PROPERTIES
                         CUDA_ARCHITECTURES "${DSV41_CUDA_ARCH}")
+  endif()
 endif()
