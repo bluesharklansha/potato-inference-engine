@@ -34,7 +34,7 @@
 #include <cstdint>
 #include <string>
 
-#include "cuda_compat.hpp"
+#include <cuda_runtime.h>
 
 namespace dsv41 {
 namespace cuda {

@@ -1,0 +1,21 @@
+# 换行符策略
+#
+# 为什么要有这个文件：本仓库的构建脚本是 Windows 批处理（.cmd）。
+# git 默认会在提交时把 CRLF 归一化成 LF，而 clone 端如果没有开 autocrlf，
+# 取出来的 .cmd 就是纯 LF —— cmd.exe 解析 LF 的批处理在某些结构
+# （标签 / 括号块 / 续行）上会出错，表现为莫名其妙的语法错误。
+# 这里显式钉死：批处理和脚本一律 CRLF，shell 脚本一律 LF。
+* text=auto
+
+*.cmd  text eol=crlf
+*.bat  text eol=crlf
+*.ps1  text eol=crlf
+
+*.sh   text eol=lf
+
+# 二进制：不要做任何换行符转换
+*.exe  binary
+*.lib  binary
+*.dll  binary
+*.png  binary
+*.gguf binary

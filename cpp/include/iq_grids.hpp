@@ -1,6 +1,6 @@
 // iq_grids.hpp —— ggml 的真实网格表（从 llama.cpp 提取）
 //
-// 来源：llama.cpp（ggml/src/ggml-common.h）
+// 来源：E:\Strata\third_party\llama.cpp\ggml\src\ggml-common.h
 //   iq1s_grid   NGRID_IQ1S = 2048 项，uint64_t（8 个 int8）
 //   iq2xxs_grid 256 项，uint64_t（8 个 uint8）
 //

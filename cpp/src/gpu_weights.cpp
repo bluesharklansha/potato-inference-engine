@@ -42,7 +42,7 @@ struct ScratchBuf {
 // 记住上次真正设置的设备。
 //
 // 为什么需要：实测 cudaSetDevice 被频繁调用会让 GPU 掉到 300 MHz
-// （实测：只调 cudaSetDevice(0)、不跨卡，也会掉速）。
+// （diag_clock_memcpy 的 F 组：只调 cudaSetDevice(0)，不跨卡，也掉）。
 // 推理引擎每 token 约 550 次 gpu_matvec，每次都调，是降频的根因。
 //
 // thread_local：不同线程的当前设备独立，缓存也独立。

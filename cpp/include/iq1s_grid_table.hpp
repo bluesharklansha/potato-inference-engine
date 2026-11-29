@@ -1,7 +1,7 @@
 // iq1s_grid_table.hpp -- IQ1_S 的 2048 项网格表（官方格式）
 //
 // 从 llama.cpp 的 ggml-common.h 提取，与 ggml 逐字节一致。
-// 源：llama.cpp（ggml/src/ggml-common.h）
+// 源：E:\Strata\third_party\llama.cpp\ggml\src\ggml-common.h
 //
 // 每项 8 个 int8，取值 -1/0/1（三进制）。
 // 官方 dequantize_row_iq1_s 用：

@@ -2,15 +2,14 @@
 build/
 out/
 *.obj
-*.o
-*.a
 *.exe
-*.dll
 *.lib
+*.dll
 *.pdb
 *.ilk
 *.exp
-# ninja 的中间文件（若有人把构建目录放到 build/ 之外）
+*.o
+*.a
 .ninja_deps
 .ninja_log
 build.ninja
@@ -20,8 +19,12 @@ build.ninja
 CMakeCache.txt
 CMakeFiles/
 cmake_install.cmake
-# 用户自己的 preset 覆盖层（CMakePresets.json 本身要入库）
 CMakeUserPresets.json
+
+# 模型权重（绝不入库）
+*.gguf
+*.safetensors
+*.bin
 
 # 临时 / 日志
 *.log
@@ -30,17 +33,6 @@ CMakeUserPresets.json
 *.orig
 *.rej
 *.swp
-.cache/
-
-# 模型权重（绝不入库）
-*.gguf
-*.safetensors
-*.bin
-
-# Python
-__pycache__/
-*.pyc
-*.pyo
 
 # 凭据（绝不入库）
 .env
@@ -52,5 +44,7 @@ credentials*
 # 编辑器 / 系统
 .vs/
 .vscode/
+.idea/
 *.user
+*.suo
 Thumbs.db

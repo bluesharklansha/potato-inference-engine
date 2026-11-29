@@ -91,7 +91,7 @@ struct EngramParams {
     /// 中位数低到 1e-10，与官方 q_weight * k_weight 语义不符」。
     ///
     /// 这个顾虑已被参照引擎的文档否定。见
-    /// 参照实现的 gguf 文档（`<workspace>/ref-engine/.../docs/gguf.md`）：
+    /// ref-engine/deepseek-v4.1-flash-1017-gguf-ktransformers/docs/gguf.md：
     ///   "The F32 gate is split back at load into a bf16 pair whose product is
     ///    exactly the gate. The gate is a product of two bf16 values, so its
     ///    significand is a product of two integers below 256, and any such pair

@@ -128,7 +128,7 @@ echo     %%ProgramFiles(x86)%%\Microsoft Visual Studio\2022\BuildTools
 echo     %%ProgramFiles(x86)%%\Microsoft Visual Studio\2019\BuildTools
 echo.
 echo   装好后重试；或 set VCVARS_OVERRIDE=完整路径 显式指定。
-echo   参考 docs/BUILD_ENV.md
+echo   参考 README.md 的「构建」一节
 endlocal
 exit /b 1
 

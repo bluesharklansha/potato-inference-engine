@@ -24,7 +24,7 @@
 |---|---|---|
 | `cpp/include/iq1s_grid_table.hpp` | 117 KB | IQ1_S 2048 项链式码本（`iq1s_grid`） |
 | `cpp/include/iq_grids.hpp` | 99 KB | IQ2_XS / IQ2_S / IQ2_XXS / IQ1_S 等码本表 |
-| `cpp/src/cuda/iq_grids_cuda.cuh` | 63 KB | `__device__` 版本：**IQ1_S 码本**（`kIQ1SGridCuda[2048][8]`）、**IQ2_XXS 码本**（`kIQ2XXSGridCuda[256][8]`）、**IQ2_XS 符号表**（`kSignsIQ2XSCuda[128]`，对应上游 `ksigns_iq2xs`） |
+| `cpp/src/cuda/iq_grids_cuda.cuh` | 63 KB | IQ1_S 与 IQ2_XXS 码本的 `__device__` 版本 |
 | `cpp/src/cuda/gemv_iq2xs_grids.inc` | 49 KB | IQ2_XS / IQ2_S / IQ3_XXS 的 CUDA 码本 |
 | `cpp/include/iq3xxs_tables.hpp` | 4.9 KB | IQ3_XXS 码本与符号表 |
 

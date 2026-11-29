@@ -19,7 +19,7 @@
 //      最初以为这是未知格式：块长实测 256 权重 / 72 字节，
 //      而已知 ggml 类型里没有 72 字节的（最接近 IQ1_S 50、IQ2_XXS 66）。
 //
-//      实际在 ggml 源码里查到了定义（llama.cpp 的 ggml/）：
+//      实际在 ggml 源码里查到了定义（third_party/llama.cpp/ggml/）：
 //          ggml.h:        GGML_TYPE_Q2_0 = 42
 //          ggml-common.h: #define QK2_0 64
 //                         struct { ggml_half d; uint8_t qs[QK2_0/4]; }  // 18 B

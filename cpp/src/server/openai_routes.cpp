@@ -17,6 +17,19 @@ namespace {
 const char* kJson = "application/json; charset=utf-8";
 const char* kSse = "text/event-stream; charset=utf-8";
 
+/// OpenAI 风格的错误体：{"error":{"message":..., "type":..., "code":...}}
+/// 所有错误路径统一走这里 —— 客户端（openai-python / LangChain / Cherry Studio）
+/// 都按这个结构解析错误，返回纯文本会让它们报"解析失败"而不是显示真正原因。
+Json error_body(const std::string& message, const char* type, int code) {
+    Json root = Json::make_object();
+    Json err = Json::make_object();
+    err.set("message", message);
+    err.set("type", type);
+    err.set("code", static_cast<int64_t>(code));
+    root.set("error", err);
+    return root;
+}
+
 int64_t now_epoch() {
     return static_cast<int64_t>(std::time(nullptr));
 }
@@ -170,24 +183,17 @@ void handle_chat(PieService* svc, const ServerConfig& cfg, const HttpRequest& re
     Json body;
     std::string jerr;
     if (!Json::parse(req.body, &body, &jerr)) {
-        Json e = Json::make_object();
-        Json err = Json::make_object();
-        err.set("message", std::string("请求体不是合法 JSON: ") + jerr);
-        err.set("type", "invalid_request_error");
-        e.set("error", err);
-        conn.send(400, kJson, e.dump());
+        conn.send(400, kJson,
+                  error_body(std::string("请求体不是合法 JSON: ") + jerr,
+                             "invalid_request_error", 400).dump());
         return;
     }
 
     std::string merr;
     std::vector<ChatMessage> messages = parse_messages(body, &merr);
     if (messages.empty()) {
-        Json e = Json::make_object();
-        Json err = Json::make_object();
-        err.set("message", merr);
-        err.set("type", "invalid_request_error");
-        e.set("error", err);
-        conn.send(400, kJson, e.dump());
+        conn.send(400, kJson,
+                  error_body(merr, "invalid_request_error", 400).dump());
         return;
     }
 
@@ -207,12 +213,7 @@ void handle_chat(PieService* svc, const ServerConfig& cfg, const HttpRequest& re
             s.finish_reason = r.finish_reason;
         }
         if (!r.ok) {
-            Json e = Json::make_object();
-            Json err = Json::make_object();
-            err.set("message", r.error);
-            err.set("type", "server_error");
-            e.set("error", err);
-            conn.send(500, kJson, e.dump());
+            conn.send(500, kJson, error_body(r.error, "server_error", 500).dump());
             return;
         }
         Json root = Json::make_object();
@@ -242,7 +243,8 @@ void handle_chat(PieService* svc, const ServerConfig& cfg, const HttpRequest& re
 
     // ---- 流式 ----
     conn.begin_stream(kSse);
-    auto send_chunk = [&](const std::string& delta, const char* finish) -> bool {
+    auto send_chunk = [&](const std::string& delta, const char* finish,
+                          const char* role = nullptr) -> bool {
         Json root = Json::make_object();
         root.set("id", id);
         root.set("object", "chat.completion.chunk");
@@ -252,6 +254,8 @@ void handle_chat(PieService* svc, const ServerConfig& cfg, const HttpRequest& re
         Json t = Json::make_object();
         t.set("index", static_cast<int64_t>(0));
         Json d = Json::make_object();
+        // OpenAI 的第一个 chunk 带 {"role":"assistant"}，有些客户端靠它初始化消息。
+        if (role != nullptr) d.set("role", role);
         if (!delta.empty()) d.set("content", delta);
         t.set("delta", d);
         t.set("finish_reason", finish == nullptr ? Json() : Json::make_string(finish));
@@ -261,7 +265,7 @@ void handle_chat(PieService* svc, const ServerConfig& cfg, const HttpRequest& re
         return conn.write(line);
     };
 
-    if (!send_chunk(std::string(), nullptr)) {
+    if (!send_chunk(std::string(), nullptr, "assistant")) {
         conn.end_stream();
         return;
     }
@@ -295,7 +299,19 @@ void handle_completions(PieService* svc, const ServerConfig& cfg,
     Json body;
     std::string jerr;
     if (!Json::parse(req.body, &body, &jerr)) {
-        conn.send_text(400, "请求体不是合法 JSON");
+        conn.send(400, kJson,
+                  error_body(std::string("请求体不是合法 JSON: ") + jerr,
+                             "invalid_request_error", 400).dump());
+        return;
+    }
+    // 本版本没有实现 /v1/completions 的 SSE 流式；与其静默返回非流式结果，
+    // 不如明确报错让调用方改用 chat/completions 或不带 stream。
+    if (body["stream"].as_bool(false)) {
+        conn.send(400, kJson,
+                  error_body("/v1/completions 暂不支持 stream=true；"
+                             "请改用 /v1/chat/completions（支持 SSE），"
+                             "或不带 stream 调用本接口。",
+                             "invalid_request_error", 400).dump());
         return;
     }
     const std::string prompt = body["prompt"].as_string();
@@ -308,7 +324,7 @@ void handle_completions(PieService* svc, const ServerConfig& cfg,
                                      return true;
                                  });
     if (!r.ok) {
-        conn.send_text(500, r.error);
+        conn.send(500, kJson, error_body(r.error, "server_error", 500).dump());
         return;
     }
     Json root = Json::make_object();
@@ -323,6 +339,12 @@ void handle_completions(PieService* svc, const ServerConfig& cfg,
     t.set("finish_reason", r.finish_reason);
     choices.push(t);
     root.set("choices", choices);
+    Json usage = Json::make_object();
+    usage.set("prompt_tokens", static_cast<int64_t>(r.n_prompt));
+    usage.set("completion_tokens", static_cast<int64_t>(r.n_generated));
+    usage.set("total_tokens",
+              static_cast<int64_t>(r.n_prompt + r.n_generated));
+    root.set("usage", usage);
     conn.send(200, kJson, root.dump());
 }
 
@@ -340,6 +362,23 @@ HttpServer::Handler make_handler(PieService* svc, const ServerConfig& cfg,
             conn.send(200, kJson, root.dump());
             return;
         }
+        if (path.rfind("/v1/models/", 0) == 0) {
+            // GET /v1/models/{id}：部分客户端（含 openai-python 的 models.retrieve）
+            // 会单独取一个模型。
+            const std::string want = path.substr(std::string("/v1/models/").size());
+            if (want == cfg.served_model_id) {
+                Json m = Json::make_object();
+                m.set("id", cfg.served_model_id);
+                m.set("object", "model");
+                m.set("created", now_epoch());
+                m.set("owned_by", "local");
+                conn.send(200, kJson, m.dump());
+            } else {
+                conn.send(404, kJson,
+                          error_body("模型不存在: " + want, "invalid_request_error", 404).dump());
+            }
+            return;
+        }
         if (path.rfind("/v1/models", 0) == 0) {
             handle_models(cfg, conn);
             return;
@@ -350,7 +389,8 @@ HttpServer::Handler make_handler(PieService* svc, const ServerConfig& cfg,
         }
         if (path == "/v1/chat/completions") {
             if (req.method != "POST") {
-                conn.send_text(405, "只支持 POST");
+                conn.send(405, kJson,
+                          error_body("只支持 POST", "invalid_request_error", 405).dump());
                 return;
             }
             handle_chat(svc, cfg, req, conn);
@@ -358,7 +398,8 @@ HttpServer::Handler make_handler(PieService* svc, const ServerConfig& cfg,
         }
         if (path == "/v1/completions") {
             if (req.method != "POST") {
-                conn.send_text(405, "只支持 POST");
+                conn.send(405, kJson,
+                          error_body("只支持 POST", "invalid_request_error", 405).dump());
                 return;
             }
             handle_completions(svc, cfg, req, conn);

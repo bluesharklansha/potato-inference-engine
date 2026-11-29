@@ -95,7 +95,7 @@ void rope_inplace(float* vec, int32_t head_dim, int32_t rot_dim,
 /// 短上下文（pos << 65536）两者接近，所以现在测不出差异；
 /// pos 接近或超过 65536 时，i >= correction_range[0] 的那一半维度会完全错位。
 /// 现在与官方 model.py:376-386 的 `precompute_freqs_cis` 逐项对齐，
-/// 对拍用的外部脚本未随仓库发布（YaRN 正确性已由本引擎的单测覆盖）。
+/// 对拍见 tools/yarn_diff.cpp（与 F:\DSH工作区\yarn-check\ 的 Python 参考对拍）。
 ///
 /// V4.1: factor=16, beta_fast=32, beta_slow=1, original_ctx=65536。
 /// original_ctx <= 0 表示不启用 YaRN（等价于官方 `original_seq_len = 0`）。

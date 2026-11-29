@@ -188,7 +188,7 @@ static_assert(sizeof(BlockMXFP4) == 17, "MXFP4 block must be 17 bytes");
 
 /// Q2_0: 64 权重 / 18 字节（GGML 类型 42，GSQ-RCO 用）
 ///
-/// 严格按 ggml 定义（llama.cpp 的 ggml/，未随仓库发布）：
+/// 严格按 ggml 定义（third_party/llama.cpp/ggml/）：
 ///   ggml-common.h:  #define QK2_0 64
 ///                   struct { ggml_half d; uint8_t qs[QK2_0/4]; }
 ///   ggml-quants.c:  y[j] = (((qs[j/4] >> ((j%4)*2)) & 3) - 1) * d
