@@ -37,7 +37,7 @@ option(DSV41_WITH_CUDA "构建 CUDA 后端" ON)
 set(DSV41_CUDA_ARCH "" CACHE STRING
     "CUDA 架构列表（分号分隔的 sm_XX 的 XX 部分，如 \"61;75\"）；留空则自动探测")
 
-if(DSV41_CUDA_ARCH STREQUAL "")
+if(DSV41_WITH_CUDA AND DSV41_CUDA_ARCH STREQUAL "")
   # 尝试用 nvidia-smi 探测（找不到就静默跳过，不报错）
   execute_process(
     COMMAND nvidia-smi --query-gpu=compute_cap --format=csv,noheader
@@ -91,6 +91,19 @@ if(DSV41_WITH_CUDA)
 
     set(_pie_keep "")
     set(_pie_dropped "")
+    set(_pie_invalid "")
+    # 先筛掉明显非法的值（不是纯数字）——否则把 75 打成 abc 时，会看到
+    # "所有请求的架构都不被支持，请安装 CUDA 12.8"，误导性极强。
+    foreach(_a IN LISTS DSV41_CUDA_ARCH)
+      if(NOT _a MATCHES "^[0-9]+$")
+        list(APPEND _pie_invalid "${_a}")
+      endif()
+    endforeach()
+    if(_pie_invalid)
+      message(FATAL_ERROR
+        "PIE: DSV41_CUDA_ARCH 里有非法值 [${_pie_invalid}]。"
+        "      期望形如 75 或 61;75 的两位数字（sm_XX 的 XX 部分，分号分隔）。")
+    endif()
     foreach(_a IN LISTS DSV41_CUDA_ARCH)
       if(_a IN_LIST _pie_supported)
         list(APPEND _pie_keep "${_a}")
@@ -119,7 +132,11 @@ if(DSV41_WITH_CUDA)
   endif()
 endif()
 
-message(STATUS "PIE: CUDA_ARCHITECTURES = ${DSV41_CUDA_ARCH}")
+if(DSV41_WITH_CUDA)
+  message(STATUS "PIE: CUDA_ARCHITECTURES = ${DSV41_CUDA_ARCH}")
+else()
+  message(STATUS "PIE: DSV41_WITH_CUDA=OFF -> 纯 CPU 构建，不编译 CUDA 后端")
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -400,6 +417,12 @@ if(DSV41_WITH_CUDA)
   )
   target_include_directories(dsv41_cuda PUBLIC include)
   target_link_libraries(dsv41_cuda PUBLIC CUDA::cudart)
+  # dsv41_cuda 自己的 .cu 也必须看到这个宏：
+  # include/cuda/cuda_compat.hpp 靠它决定「转发真 CUDA 头」还是「给占位类型」。
+  # 之前只有 dsv41_core 定义了这个宏，结果 nvcc 编译 dsv41_cuda 时走了占位分支，
+  # 与 <cuda_runtime.h> 里已有的 cudaStream_t / dim3 / cudaError_t 撞成
+  # "invalid redeclaration of type name"。PUBLIC 让链接 dsv41_cuda 的工具也拿到。
+  target_compile_definitions(dsv41_cuda PUBLIC DSV41_WITH_CUDA=1)
   set_target_properties(dsv41_cuda PROPERTIES
     CUDA_ARCHITECTURES "${DSV41_CUDA_ARCH}"
     CUDA_STANDARD 17
@@ -706,9 +729,12 @@ if(TARGET diag_gemv_bench)
 target_link_libraries(diag_gemv_bench PRIVATE dsv41_core)
 endif()
 
-pie_add_tool(dsv41_q6kstrat_test tools/test_q6k_strategy.cu)
-if(TARGET dsv41_q6kstrat_test)
-target_link_libraries(dsv41_q6kstrat_test PRIVATE dsv41_core)
+# 只有 .cu 源的目标：纯 CPU 构建下整体跳过（否则 linker language 无法确定）
+if(DSV41_WITH_CUDA)
+  pie_add_tool(dsv41_q6kstrat_test tools/test_q6k_strategy.cu)
+  if(TARGET dsv41_q6kstrat_test)
+  target_link_libraries(dsv41_q6kstrat_test PRIVATE dsv41_core)
+  endif()
 endif()
 
 pie_add_tool(diag_pcie tools/diag_pcie.cpp)
@@ -827,14 +853,20 @@ if(TARGET diag_clock_highmem)
 target_link_libraries(diag_clock_highmem PRIVATE dsv41_core)
 endif()
 
-pie_add_tool(dsv41_q6k_mr_test tools/test_q6k_multirow.cu)
-if(TARGET dsv41_q6k_mr_test)
-target_link_libraries(dsv41_q6k_mr_test PRIVATE dsv41_cuda)
+# 只有 .cu 源的目标：纯 CPU 构建下整体跳过（否则 linker language 无法确定）
+if(DSV41_WITH_CUDA)
+  pie_add_tool(dsv41_q6k_mr_test tools/test_q6k_multirow.cu)
+  if(TARGET dsv41_q6k_mr_test)
+  target_link_libraries(dsv41_q6k_mr_test PRIVATE dsv41_cuda)
+  endif()
 endif()
 
-pie_add_tool(diag_iq1s_verify tools/diag_iq1s_verify.cu)
-if(TARGET diag_iq1s_verify)
-target_link_libraries(diag_iq1s_verify PRIVATE dsv41_cuda)
+# 只有 .cu 源的目标：纯 CPU 构建下整体跳过（否则 linker language 无法确定）
+if(DSV41_WITH_CUDA)
+  pie_add_tool(diag_iq1s_verify tools/diag_iq1s_verify.cu)
+  if(TARGET diag_iq1s_verify)
+  target_link_libraries(diag_iq1s_verify PRIVATE dsv41_cuda)
+  endif()
 endif()
 
 # IQ1_S 三路对照：CPU 参考 / CPU 融合 / GPU，用真实 GGUF 权重

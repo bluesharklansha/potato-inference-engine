@@ -31,7 +31,7 @@
 #include <string>
 #include <vector>
 
-#include <cuda_runtime.h>
+#include "cuda_compat.hpp"
 
 namespace dsv41 {
 namespace cuda {
