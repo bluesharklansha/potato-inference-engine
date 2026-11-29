@@ -65,17 +65,28 @@ public:
 
     /// 把 [0, n) 分给池里的线程执行 job(i)，全部完成后返回。
     void run(int32_t n, const std::function<void(int32_t)>& job) {
-        if (n <= 0) return;
-        if (n == 1) {
-            job(0);
+        run(n, n, job);
+    }
+
+    /// 通用版：n_workers 个参与者（含调用方）分摊 n_tasks 个任务。
+    ///
+    /// 为什么要把「参与者数」和「任务数」分开：gate 和 up 是同形状的两个
+    /// 张量、同一份 x，合成一次 run（n_tasks = 2*n_workers）可以少一次
+    /// 「通知-等待」往返；但参与者仍然只有 n_workers 个 —— 不能靠调大 n
+    /// 来实现，否则 worker 线程数会一起翻倍（多出来的只会空转）。
+    void run(int32_t n_workers, int32_t n_tasks,
+             const std::function<void(int32_t)>& job) {
+        if (n_tasks <= 0) return;
+        if (n_workers <= 1) {
+            for (int32_t i = 0; i < n_tasks; ++i) job(i);
             return;
         }
         std::unique_lock<std::mutex> lk(mu_);
-        ensure_workers(static_cast<size_t>(n));   // 只建 n-1 个，自己算一个
+        ensure_workers(static_cast<size_t>(n_workers));  // 只建 n-1 个，自己算一个
         job_ = &job;
-        n_ = n;
+        n_ = n_tasks;
         next_ = 0;
-        remaining_ = n;
+        remaining_ = n_tasks;
         gen_.fetch_add(1, std::memory_order_release);
         cv_.notify_all();
 
@@ -90,6 +101,18 @@ public:
         }
         done_cv_.wait(lk, [this] { return remaining_ == 0; });
         job_ = nullptr;
+    }
+
+    /// 预先建好 worker 线程。
+    ///
+    /// 首次 run() 会现场创建 n-1 个 std::thread：7 个大约 1~3 ms，
+    /// 而一个专家的计算本身只有 3~8 ms —— 这段开销直接压在 CPU lane
+    /// 第一个专家的关键路径上（实测 [CPULANE] layer=0 比稳态高 2~6 ms）。
+    /// CPU lane 线程启动时调一次即可。
+    void warm(int32_t n) {
+        if (n <= 1) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        ensure_workers(static_cast<size_t>(n));
     }
 
     [[nodiscard]] int32_t workers() const {

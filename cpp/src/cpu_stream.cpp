@@ -18,6 +18,14 @@
 #include <cstring>
 
 #include "dequant.hpp"
+// simd.hpp 必须在 dequant.hpp 之后包含：本文件原来没有包含任何定义
+// DSV41_HAVE_AVX2 的头，导致下面通用路径里的 AVX2/FMA 与 _mm_prefetch
+// 全是编译期死代码 —— 实际跑的是纯标量循环。
+// 证据：dumpbin /disasm cpu_stream.cpp.obj（/arch:AVX2 编）里
+//       vfmadd 0 条、prefetch 0 条、mulss/addss 14 条。
+// 注意：融合 kernel（cpu_stream_iq2.cpp / cpu_stream_iq1s.cpp）用的是
+// #if defined(__AVX2__)，不受这里影响，数值也不变。
+#include "simd.hpp"
 
 #ifdef DSV41_HAVE_AVX2
 #include <immintrin.h>

@@ -1416,6 +1416,17 @@ void ExpertStream::prefetch_experts(const QuantWeight& gate_exps,
                                     const QuantWeight& down_exps,
                                     int32_t n_exp, const int32_t* ids,
                                     int32_t n) {
+    {
+        static int dbg0 = 0;
+        if (dbg0 < 3) {
+            std::fprintf(stderr,
+                         "[PREFETCH] 进入 layer_=%d resident=%d n=%d n_exp=%d "
+                         "slot_bytes_=%lld\n",
+                         layer_, (int)(resident_ != nullptr), n, n_exp,
+                         static_cast<long long>(slot_bytes_));
+            ++dbg0;
+        }
+    }
     if (resident_ == nullptr || ids == nullptr || n <= 0 || n_exp <= 0) {
         return;
     }
@@ -1449,16 +1460,58 @@ void ExpertStream::prefetch_experts(const QuantWeight& gate_exps,
     }
     const QuantWeight* W[3] = {&gate_exps, &up_exps, &down_exps};
     void* st = prefetch_stream_;
+    int64_t ok = 0;
+    int64_t skipped = 0;
     for (int32_t i = 0; i < n; ++i) {
         const int32_t eid = ids[i];
         if (eid < 0 || eid >= n_exp) {
             continue;
         }
         for (int32_t t2 = 0; t2 < 3; ++t2) {
+            // 槽装不下的张量直接跳过：ensure_resident 开头就有
+            //   if (bytes > cfg_.slot_bytes) return nullptr
+            // 而 IQ2_XS 的 gate/up 是 3.25 MiB > 3 MiB 槽 -> 永远失败。
+            if (exps_bytes_[t2] > slot_bytes_) {
+                ++skipped;
+                continue;
+            }
             const uint8_t* src =
                 W[t2]->data + static_cast<int64_t>(eid) * exps_bytes_[t2];
-            (void)resident_->ensure_resident(layer_, eid, t2, src,
-                                             exps_bytes_[t2], nullptr, st);
+            // ★ 键必须是下一层（layer_+1）：这些专家是给 L+1 用的。
+            //   用 layer_ 会存成 (L, eid, tag)，下一层查 (L+1, ...) 全 miss，
+            //   720 条僵尸条目占满槽 -> 驱逐还在飞的拷贝 -> 崩。
+            const void* got = resident_->ensure_resident(
+                layer_ + 1, eid, t2, src, exps_bytes_[t2], nullptr, st);
+            if (got != nullptr) {
+                ++ok;
+            } else {
+                ++skipped;
+            }
+        }
+    }
+    // 实验：同步预取流，排除「拷贝还在飞就被驱逐」这类竞争。
+    // 如果同步后不崩，说明崩溃来自 in-flight 竞争；
+    // 如果仍崩，说明问题在 ensure_resident 本身。
+    {
+        static const bool kSync = [] {
+            return std::getenv("DSV41_PREFETCH_SYNC") != nullptr;
+        }();
+        if (kSync) {
+            cudaStreamSynchronize(static_cast<cudaStream_t>(prefetch_stream_));
+        }
+    }
+    {
+        static int dbg = 0;
+        if (dbg < 6) {
+            std::fprintf(stderr,
+                         "[PREFETCH] layer=%d 预测 %d 个专家 -> 装进 %lld 块，跳过 %lld 块"
+                         "（槽 %lld B，gate/up %lld B，down %lld B）\n",
+                         layer_, n, static_cast<long long>(ok),
+                         static_cast<long long>(skipped),
+                         static_cast<long long>(slot_bytes_),
+                         static_cast<long long>(exps_bytes_[0]),
+                         static_cast<long long>(exps_bytes_[2]));
+            ++dbg;
         }
     }
 #else

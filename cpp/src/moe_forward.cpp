@@ -286,7 +286,9 @@ void par_matvec(const QuantWeight& w, const float* x, float* y,
         QuantWeight sub = w;
         sub.data = w.data + r0 * rb;
         sub.n_out = r1 - r0;
-        std::vector<float> scratch;
+        // thread_local：一个专家要跑 24 次（3 张量 x 8 线程），
+        // 原来每次都新建一个空 vector
+        static thread_local std::vector<float> scratch;
         if (kUseMq) {
             matvec_quant(sub, x, y + r0, &scratch);
         } else {
@@ -311,6 +313,46 @@ void par_matvec(const QuantWeight& w, const float* x, float* y,
     });
 }
 
+/// 一次 run() 里同时算 gate 和 up（同形状、同一份 x）。
+///
+/// gate 与 up 的每一行都是彼此独立的点积，合并到一次 run 里不改变任何
+/// 一行的累加顺序 -> 结果与分别调用 par_matvec 逐位相同。
+/// 收益：少一次「通知-等待」往返，而且 8 个线程各自把 gate 的一段和 up 的
+/// 一段接着做，x 的那 20 KiB 一直留在 L1/L2。
+void par_matvec2(const QuantWeight& wa, const QuantWeight& wb, const float* x,
+                 float* ya, float* yb, int32_t n_threads,
+                 const CpuStreamConfig& cfg, int32_t gi = -1) {
+    (void)cfg;   // 与 par_matvec 一致：统一用默认 CpuStreamConfig
+    const int64_t rows = wa.n_out;
+    const int64_t rb = wa.row_bytes();
+    int32_t t_count = n_threads;
+    if (t_count > rows) t_count = static_cast<int32_t>(rows);
+    static const CpuStreamConfig kCfg{};
+    auto run_rows = [&x, rb](const QuantWeight& w, float* y, int64_t r0,
+                             int64_t r1) {
+        QuantWeight sub = w;
+        sub.data = w.data + r0 * rb;
+        sub.n_out = r1 - r0;
+        static thread_local std::vector<float> scratch;
+        cpu_stream_matvec(sub, x, y + r0, &scratch, kCfg);
+    };
+    if (t_count <= 1 || rows <= 0) {
+        run_rows(wa, ya, 0, rows);
+        run_rows(wb, yb, 0, rows);
+        return;
+    }
+    CpuLanePool::instance(gi).run(t_count, 2 * t_count, [&](int32_t t) {
+        const int32_t i = (t < t_count) ? t : (t - t_count);
+        const int64_t r0 = rows * i / t_count;
+        const int64_t r1 = rows * (i + 1) / t_count;
+        if (t < t_count) {
+            run_rows(wa, ya, r0, r1);
+        } else {
+            run_rows(wb, yb, r0, r1);
+        }
+    });
+}
+
 /// 多线程版单专家 FFN（gate -> swiglu -> down）。
 bool cpu_expert_mt(const ExpertWeights& e, const MoeParams& p, const float* x,
                    float* out, int32_t n_threads, int32_t force_group = -1) {
@@ -331,8 +373,7 @@ bool cpu_expert_mt(const ExpertWeights& e, const MoeParams& p, const float* x,
     std::vector<float> hg(static_cast<size_t>(p.inter_dim), 0.0f);
     std::vector<float> hu(static_cast<size_t>(p.inter_dim), 0.0f);
 
-    par_matvec(e.gate, x, hg.data(), n_threads, kCfg, gi);
-    par_matvec(e.up, x, hu.data(), n_threads, kCfg, gi);
+    par_matvec2(e.gate, e.up, x, hg.data(), hu.data(), n_threads, kCfg, gi);
 
     // SwiGLU（官方 model.py:847-850）
     //   up   = clamp(up, -limit, +limit)
@@ -1276,6 +1317,8 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                 const int32_t gi_cpu = ci;
                 ExpertWeights ew;
                 std::vector<float> tmp(static_cast<size_t>(p.dim), 0.0f);
+                // 先把线程池建好，别让第一个专家替所有层付建线程的钱
+                CpuLanePool::instance(gi_cpu).warm(kCpuThreads);
                 const auto _tc0 = std::chrono::steady_clock::now();
                 int32_t cpu_batches = 0;
                 // pull 循环：一次领 kPullCpu 个，受 kCpuCap 限制
