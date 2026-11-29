@@ -793,6 +793,26 @@ void route_select_fast(const float* gate_logits, int32_t n_experts,
 
 }  // namespace
 
+// 投机预取用的路由历史（跨 token 保留）
+struct ExpertHistory {
+    static constexpr int32_t kMaxL = 64;
+    static constexpr int32_t kMaxK = 8;
+    int32_t prev[kMaxL][kMaxK];
+    int32_t prev_n[kMaxL];
+    int32_t cur[kMaxL][kMaxK];
+    int32_t cur_n[kMaxL];
+    int32_t last_layer = -1;
+    int tok_done = 0;
+    // 统计
+    long long hit = 0;
+    long long tot = 0;
+    int layer_cnt = 0;
+};
+inline ExpertHistory& expert_history() {
+    static ExpertHistory h{};
+    return h;
+}
+
 bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                        const float* x, MoeWorkspace* ws, float* out,
                        std::string* error) {
@@ -910,17 +930,18 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
     //
     // 如果这个并集覆盖不了实际的 top-k，预取就是白搬 —— 必须先量出来。
     {
-        constexpr int32_t kMaxL = 64;
-        constexpr int32_t kMaxK = 8;
-        static int32_t prev_tok[kMaxL][kMaxK];
-        static int32_t prev_n[kMaxL];
-        static int32_t cur_tok[kMaxL][kMaxK];
-        static int32_t cur_n[kMaxL];
-        static int32_t last_layer_seen = -1;
-        static long long hit_sum = 0;
-        static long long tot_sum = 0;
-        static int tok_done = 0;
-        static int layer_cnt = 0;
+        constexpr int32_t kMaxL = ExpertHistory::kMaxL;
+        constexpr int32_t kMaxK = ExpertHistory::kMaxK;
+        auto& H = expert_history();
+        auto& prev_tok = H.prev;
+        auto& prev_n = H.prev_n;
+        auto& cur_tok = H.cur;
+        auto& cur_n = H.cur_n;
+        auto& last_layer_seen = H.last_layer;
+        auto& hit_sum = H.hit;
+        auto& tot_sum = H.tot;
+        auto& tok_done = H.tok_done;
+        auto& layer_cnt = H.layer_cnt;
 
         const int32_t L = ws->last_layer < kMaxL ? ws->last_layer : kMaxL - 1;
         if (last_layer_seen >= 0 && L <= last_layer_seen) {
@@ -1095,6 +1116,49 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
         //     因为 forward_batch 是一次入队+层末一次同步，逐个算会退化）
         //   CPU lane pull 大小 = DSV41_PULL_CPU（默认 1，随时可退）
         std::atomic<int32_t> next_expert{0};
+
+        // ---- 发起投机预取：预测 L+1 层 ----
+        //
+        // 此刻 L 层的专家刚开始进卡，拷贝引擎随后就进入空闲段（实测占空比
+        // 65~81%），正好用来搬下一层。
+        // 预测集 = 上一 token 的 L+1 层 u 本 token 的 L 层
+        // （[PREDICT] 实测这个并集平均命中 65%）。
+        {
+            // 默认关：实测一开就崩（见下面的注释），先保留代码待查。
+            // DSV41_PREFETCH=1 打开。
+            static const bool kPf = [] {
+                return std::getenv("DSV41_PREFETCH") != nullptr;
+            }();
+            auto& hh = expert_history();
+            const int32_t Lp = ws->last_layer + 1;
+            if (kPf && Lp < ExpertHistory::kMaxL) {
+                int32_t pred[ExpertHistory::kMaxK * 2];
+                int32_t np = 0;
+                for (int32_t m = 0; m < hh.prev_n[Lp] &&
+                                    np < ExpertHistory::kMaxK * 2; ++m) {
+                    pred[np++] = hh.prev[Lp][m];
+                }
+                const int32_t Lc = ws->last_layer < ExpertHistory::kMaxL
+                                       ? ws->last_layer
+                                       : ExpertHistory::kMaxL - 1;
+                for (int32_t m = 0; m < hh.cur_n[Lc] &&
+                                    np < ExpertHistory::kMaxK * 2; ++m) {
+                    pred[np++] = hh.cur[Lc][m];
+                }
+                if (np > 0) {
+                    for (int32_t si = 0; si < n_streams; ++si) {
+                        ExpertStream* e2 = ws->expert_streams[(size_t)si];
+                        if (e2 != nullptr && e2->ready()) {
+                            // 必须先 set_layer：ensure_resident 用 layer_ 做键，
+                            // 而 layer_ 平时是 lane 线程里才设的，这里还是上一层。
+                            e2->set_layer(ws->last_layer);
+                            e2->prefetch_experts(w.gate_exps, w.up_exps,
+                                                 w.down_exps, 384, pred, np);
+                        }
+                    }
+                }
+            }
+        }
         const int32_t kPullGpu = [] {
             const char* v = std::getenv("DSV41_PULL_GPU");
             const int32_t n = v != nullptr ? std::atoi(v) : 1;

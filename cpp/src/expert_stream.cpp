@@ -1404,5 +1404,67 @@ std::string ExpertStream::describe() const {
                             (1024.0 * 1024.0) << " MiB\n";
     return os.str();
 }
+// ---------------------------------------------------------------------------
+// 投机预取
+//
+// 只负责「把权重提前搬进池」，不参与计算、不等结果、不占用关键路径的流。
+// 预测命中率实测 ~65%，35% 白搬 —— 白搬只用空闲带宽；风险是占槽，
+// 但紧接着真实路由就会覆盖，被挤掉的会立刻换回。
+// ---------------------------------------------------------------------------
+void ExpertStream::prefetch_experts(const QuantWeight& gate_exps,
+                                    const QuantWeight& up_exps,
+                                    const QuantWeight& down_exps,
+                                    int32_t n_exp, const int32_t* ids,
+                                    int32_t n) {
+    if (resident_ == nullptr || ids == nullptr || n <= 0 || n_exp <= 0) {
+        return;
+    }
+#ifdef DSV41_WITH_CUDA
+    if (prefetch_stream_ == nullptr) {
+        cudaStream_t st = nullptr;
+        if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) !=
+            cudaSuccess) {
+            return;
+        }
+        prefetch_stream_ = static_cast<void*>(st);
+    }
+    if (exps_n_exp_ != n_exp) {
+        // 每专家字节数只算一次
+        exps_n_exp_ = n_exp;
+        const int64_t rpe[3] = {gate_exps.n_out / n_exp, up_exps.n_out / n_exp,
+                                down_exps.n_out / n_exp};
+        const int64_t rb[3] = {gate_exps.row_bytes(), up_exps.row_bytes(),
+                               down_exps.row_bytes()};
+        if (rpe[0] <= 0 || rpe[1] <= 0 || rpe[2] <= 0 || rb[0] <= 0 ||
+            rb[1] <= 0 || rb[2] <= 0) {
+            exps_n_exp_ = -1;
+            return;
+        }
+        for (int32_t t2 = 0; t2 < 3; ++t2) {
+            exps_bytes_[t2] = rpe[t2] * rb[t2];
+        }
+    }
+    if (exps_n_exp_ < 0) {
+        return;
+    }
+    const QuantWeight* W[3] = {&gate_exps, &up_exps, &down_exps};
+    void* st = prefetch_stream_;
+    for (int32_t i = 0; i < n; ++i) {
+        const int32_t eid = ids[i];
+        if (eid < 0 || eid >= n_exp) {
+            continue;
+        }
+        for (int32_t t2 = 0; t2 < 3; ++t2) {
+            const uint8_t* src =
+                W[t2]->data + static_cast<int64_t>(eid) * exps_bytes_[t2];
+            (void)resident_->ensure_resident(layer_, eid, t2, src,
+                                             exps_bytes_[t2], nullptr, st);
+        }
+    }
+#else
+    (void)gate_exps; (void)up_exps; (void)down_exps; (void)n_exp;
+#endif
+}
+
 
 }  // namespace dsv41

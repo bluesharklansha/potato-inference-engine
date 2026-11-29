@@ -132,6 +132,20 @@ public:
     ///
     /// 非空时：专家张量先尝试常驻，命中则跳过 H2D。
     /// 池的总容量由调用方决定（例如用掉闲置显存）。
+    /// 投机预取：把 ids 里的专家权重**异步**装进常驻池，走独立的拷贝流，
+    /// 发完立即返回，不等待、不参与计算。
+    ///
+    /// 用途：用「上一 token 同层 u 本 token 上一层」预测下一层要算哪些专家。
+    /// [PREDICT] 埋点实测这个并集平均命中 65%（后半段 70~80%），
+    /// 命中的那部分 H2D 直接消失。
+    ///
+    /// 为什么必须独立流：和关键路径共用会让真实拷贝排在预取后面。
+    /// n_exp 是路由专家总数（384），用来把张量切成每专家一段。
+    void prefetch_experts(const QuantWeight& gate_exps,
+                          const QuantWeight& up_exps,
+                          const QuantWeight& down_exps, int32_t n_exp,
+                          const int32_t* ids, int32_t n);
+
     void set_resident_pool(ExpertResidentPool* pool) noexcept {
         resident_ = pool;
     }
@@ -217,6 +231,9 @@ private:
     int64_t cap_w_ = 0;      // d_w_ 的字节容量
 
     ExpertStreamStats stats_;
+    void* prefetch_stream_ = nullptr;   // 投机预取的独立拷贝流
+    int32_t exps_n_exp_ = -1;      // 缓存的专家总数
+    int64_t exps_bytes_[3] = {0, 0, 0};  // 每专家每张量的字节数
 };
 
 }  // namespace dsv41
