@@ -1,0 +1,40 @@
+{
+  "_note": "gen_gguf_headers.py 会写出真实的 manifest.json；这里是把绝对路径脱敏后的样例，字段含义见 README。",
+  "src_dir": "<REAL_GGUF_DIR>",
+  "out_dir": "<OUT_DIR>",
+  "files": [
+    {
+      "name": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00004.gguf",
+      "data_start": 5254560,
+      "logical_size": 39535776992,
+      "n_tensors": 37,
+      "n_kv": 81,
+      "alignment": 32
+    },
+    {
+      "name": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00002-of-00004.gguf",
+      "data_start": 2496,
+      "logical_size": 39494617536,
+      "n_tensors": 32,
+      "n_kv": 3,
+      "alignment": 32
+    },
+    {
+      "name": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00003-of-00004.gguf",
+      "data_start": 2336,
+      "logical_size": 39423838496,
+      "n_tensors": 30,
+      "n_kv": 3,
+      "alignment": 32
+    },
+    {
+      "name": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00004-of-00004.gguf",
+      "data_start": 56384,
+      "logical_size": 36771591232,
+      "n_tensors": 909,
+      "n_kv": 3,
+      "alignment": 32
+    }
+  ],
+  "total_logical": 155225824256
+}
