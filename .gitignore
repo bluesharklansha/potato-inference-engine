@@ -13,32 +13,30 @@ CMakeCache.txt
 CMakeFiles/
 cmake_install.cmake
 
-# 临时 / 日志
+# 临时/日志
 *.log
 *.tmp
 *.bak
-*.orig
-*.rej
 
-# 模型权重（绝不入库）
-*.gguf
-*.safetensors
-*.bin
+# 编辑器
+.vs/
+.vscode/
+*.user
+*.suo
+
+# 测试输出
+browser-screenshots/
+*.quarantine.jsonl
 
 # Python
 __pycache__/
 *.pyc
-*.pyo
 
-# 凭据（绝不入库）
-.env
-*.pem
-*.key
-*.pfx
-credentials*
+# 与本项目无关的文件（不属于本引擎，不用 git 跟踪）
+patch_dex.py
+repackage.py
+WorkBuddy2API_*
 
-# 编辑器 / 系统
-.vs/
-.vscode/
-*.user
-Thumbs.db
+# 截图 / 调试产物
+webui-check.png
+*.png

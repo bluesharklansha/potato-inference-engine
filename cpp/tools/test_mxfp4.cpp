@@ -1,7 +1,7 @@
 // ============================================================================
 // test_mxfp4.cpp -- MXFP4（GGML 类型 39）解码器自检
 //
-// 权威依据：llama.cpp (ggml/src/)
+// 权威依据：E:\Strata\third_party\llama.cpp\ggml\src\
 //   ggml-common.h  #define QK_MXFP4 32
 //                  struct { uint8_t e; uint8_t qs[16]; }    // 17 B
 //                  kvalues_fp4 = {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12}

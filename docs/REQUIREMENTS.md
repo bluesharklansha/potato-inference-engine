@@ -42,7 +42,7 @@
 
 ### 5. DSpark 投机解码
 - 3 层 MTP，`block_size=5`，`noise_token_id=128799`
-- 权重已就位：`<models>\dspark\`（3 文件 7.39 GB，SHA256 已验证）
+- 权重已就位：`E:\dsv41\dspark\`（3 文件 7.39 GB，SHA256 已验证）
 - **forward 未实现**，接受率未测
 
 ### 6. 成品
@@ -158,9 +158,9 @@ diag_profile.exe <5 个 gguf 分片>
 
 ## 八、模型位置
 
-- UD-IQ1-S：`<models>\ud-iq1s\`（5 分片，约 217 GiB）
-- GSQ-RCO IQ2_XS：`<models>\gsq\`（约 144.6 GB）
-- DSpark：`<models>\dspark\`（3 文件，7.39 GB）
+- UD-IQ1-S：`E:\dsv41\ud-iq1s\`（5 分片，约 217 GiB）
+- GSQ-RCO IQ2_XS：`E:\Bge\下载\`（约 144.6 GB）
+- DSpark：`E:\dsv41\dspark\`（3 文件，7.39 GB）
 
 ## 九、工作方法（用户要求）
 

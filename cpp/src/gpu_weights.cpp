@@ -42,7 +42,7 @@ struct ScratchBuf {
 // 记住上次真正设置的设备。
 //
 // 为什么需要：实测 cudaSetDevice 被频繁调用会让 GPU 掉到 300 MHz
-// （实测：只调 cudaSetDevice(0)、不跨卡，也会掉速）。
+// （diag_clock_memcpy 的 F 组：只调 cudaSetDevice(0)，不跨卡，也掉）。
 // 推理引擎每 token 约 550 次 gpu_matvec，每次都调，是降频的根因。
 //
 // thread_local：不同线程的当前设备独立，缓存也独立。
@@ -771,6 +771,148 @@ bool gpu_matvec_group(const GpuTensor* const* weights, int32_t n,
     }
     std::vector<float*> dx(g_dx.begin(), g_dx.begin() + n);
     std::vector<float*> dy(g_dy.begin(), g_dy.begin() + n);
+
+    // ---- 快速路径：所有组形状相同 -> 合并成 1 次 pinned H2D + 1 次 D2H ----
+    //
+    // 动机：wo_a 是 8 组 4096x1024，实测 2.16 ms/层（0.27 ms/组），
+    // 而按 wo_b 的速率（111 GB/s）kernel 本身只要 0.21 ms/层。
+    // 试过 5 种 launch 配置结果完全相同 -> 不是并行度问题，是 per-launch 固定开销。
+    // 8 组的 xs[i]/ys[i] 都指向 pageable host 内存，cudaMemcpyAsync 对 pageable
+    // 会强制走同步暂存路径，16 次传输的固定成本就是这么来的。
+    // 默认开（实测 wo_a 中位 96.6 -> 84.7 ms，三对全同向，且波动从 87~113 收到 83~86）。
+    // DSV41_NO_GROUP_BATCH=1 可退回旧的 8 次 pageable 传输。
+    static const bool kBatch = [] {
+        return std::getenv("DSV41_NO_GROUP_BATCH") == nullptr;
+    }();
+    bool same_shape = (n > 1 && n <= 8);
+    for (int32_t i = 1; same_shape && i < n; ++i) {
+        if (weights[i]->n_in != weights[0]->n_in ||
+            weights[i]->n_out != weights[0]->n_out) {
+            same_shape = false;
+        }
+    }
+    if (kBatch && same_shape) {
+        const size_t xb = static_cast<size_t>(weights[0]->n_in) * sizeof(float);
+        const size_t yb = static_cast<size_t>(weights[0]->n_out) * sizeof(float);
+        const size_t xtot = xb * static_cast<size_t>(n);
+        const size_t ytot = yb * static_cast<size_t>(n);
+
+        static float* h_x = nullptr;   // pinned
+        static float* h_y = nullptr;   // pinned
+        static size_t  cap_x = 0, cap_y = 0;
+        static void*   d_xa = nullptr;
+        static void*   d_ya = nullptr;
+        static size_t  cap_dx = 0, cap_dy = 0;
+
+        if (cap_x < xtot) {
+            if (h_x != nullptr) cudaFreeHost(h_x);
+            h_x = nullptr;
+            if (cudaHostAlloc(reinterpret_cast<void**>(&h_x), xtot,
+                              cudaHostAllocDefault) != cudaSuccess) {
+                h_x = nullptr; cap_x = 0;
+            } else {
+                cap_x = xtot;
+            }
+        }
+        if (h_x != nullptr && cap_y < ytot) {
+            if (h_y != nullptr) cudaFreeHost(h_y);
+            h_y = nullptr;
+            if (cudaHostAlloc(reinterpret_cast<void**>(&h_y), ytot,
+                              cudaHostAllocDefault) != cudaSuccess) {
+                h_y = nullptr; cap_y = 0;
+            } else {
+                cap_y = ytot;
+            }
+        }
+        if (h_x != nullptr && h_y != nullptr &&
+            (d_xa == nullptr || cap_dx < xtot)) {
+            if (d_xa != nullptr) cudaFree(d_xa);
+            d_xa = nullptr;
+            if (cudaMalloc(&d_xa, xtot) != cudaSuccess) { d_xa = nullptr; cap_dx = 0; }
+            else { cap_dx = xtot; }
+        }
+        if (h_x != nullptr && h_y != nullptr && d_xa != nullptr &&
+            (d_ya == nullptr || cap_dy < ytot)) {
+            if (d_ya != nullptr) cudaFree(d_ya);
+            d_ya = nullptr;
+            if (cudaMalloc(&d_ya, ytot) != cudaSuccess) { d_ya = nullptr; cap_dy = 0; }
+            else { cap_dy = ytot; }
+        }
+        if (h_x != nullptr && h_y != nullptr && d_xa != nullptr &&
+            d_ya != nullptr) {
+            // 拼 8 段输入到一块 pinned
+            for (int32_t i = 0; i < n; ++i) {
+                std::memcpy(h_x + static_cast<size_t>(i) * (xb / sizeof(float)),
+                            xs[i], xb);
+            }
+            cudaError_t eb = cudaSuccess;
+            if (st) {
+                eb = cudaMemcpyAsync(d_xa, h_x, xtot, cudaMemcpyHostToDevice, st);
+            } else {
+                eb = cudaMemcpy(d_xa, h_x, xtot, cudaMemcpyHostToDevice);
+            }
+            if (eb == cudaSuccess) {
+                bool kok = true;
+                for (int32_t i = 0; i < n && kok; ++i) {
+                    const GpuTensor& t = *weights[i];
+                    const float* dxp =
+                        static_cast<const float*>(d_xa) + static_cast<int64_t>(i) * (xb / sizeof(float));
+                    float* dyp =
+                        static_cast<float*>(d_ya) + static_cast<int64_t>(i) * (yb / sizeof(float));
+                    cudaError_t ei = cudaSuccess;
+                    switch (t.type_id) {
+                        case 13:
+                            ei = cuda::gemv_q5k(
+                                static_cast<const cuda::BlockQ5K*>(t.device_ptr),
+                                dxp, dyp, static_cast<int32_t>(t.n_out),
+                                static_cast<int32_t>(t.n_in), st);
+                            break;
+                        case 14:
+                            ei = cuda::gemv_q6k(
+                                static_cast<const cuda::BlockQ6K*>(t.device_ptr),
+                                dxp, dyp, static_cast<int32_t>(t.n_out),
+                                static_cast<int32_t>(t.n_in), st);
+                            break;
+                        case 8:
+                            ei = cuda::gemv_q8_0(
+                                static_cast<const cuda::BlockQ8_0G*>(t.device_ptr),
+                                dxp, dyp, static_cast<int32_t>(t.n_out),
+                                static_cast<int32_t>(t.n_in), st);
+                            break;
+                        default:
+                            ei = cudaErrorInvalidValue;
+                            break;
+                    }
+                    if (ei != cudaSuccess) kok = false;
+                }
+                if (kok) {
+                    if (st) {
+                        // 一次 D2H 到 pinned，再一次 sync
+                        if (cudaMemcpyAsync(h_y, d_ya, ytot,
+                                            cudaMemcpyDeviceToHost, st) !=
+                                cudaSuccess ||
+                            cudaStreamSynchronize(st) != cudaSuccess) {
+                            kok = false;
+                        }
+                    } else {
+                        if (cudaMemcpy(h_y, d_ya, ytot,
+                                       cudaMemcpyDeviceToHost) != cudaSuccess) {
+                            kok = false;
+                        }
+                    }
+                    if (kok) {
+                        for (int32_t i = 0; i < n; ++i) {
+                            std::memcpy(ys[i],
+                                        h_y + static_cast<size_t>(i) * (yb / sizeof(float)),
+                                        yb);
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+        // 快速路径没走通就落到通用路径（不报错）
+    }
 
     // 全部提交到同一流，不在中途同步
     for (int32_t i = 0; i < n; ++i) {

@@ -110,7 +110,9 @@ data: [DONE]
 | **`DSV41_GPUS`** | 用哪些卡，如 `0,1`。**不设就是纯 CPU，慢上百倍** |
 | `DSV41_RESIDENT_MB` | 常驻池大小 |
 | `DSV41_ZONE_M` | 分区槽数（0 = 纯 LRU） |
-| `DSV41_ENGRAM_CACHE_GIB` | Engram 缓存预算；不设则按公式算 |
+| `DSV41_ENGRAM_RESERVE_GIB` | Engram 表**不能**占用的内存（GiB） |
+| `DSV41_ENGRAM_SCALE` | Engram 注入强度（浮点，不设用默认） |
+| `DSV41_ENGRAM_STATS` | 设了就打印 Engram 命中统计 |
 | `DSV41_TEMP` | 采样温度（服务端已被请求参数覆盖） |
 
 > 注意变量名是 **`DSV41_GPUS`（复数）**。写成 `DSV41_GPU` 不会报错，但会被静默忽略 ——

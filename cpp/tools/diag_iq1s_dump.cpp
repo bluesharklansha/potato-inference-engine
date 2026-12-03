@@ -46,12 +46,7 @@ int main(int argc, char** argv) {
     const int64_t rb = w.row_bytes();
     const int64_t bytes = rb * done;
 
-    // 输出到系统临时目录（原来是硬编码的绝对路径）
-    const char* td = std::getenv("TEMP");
-    if (td == nullptr) td = std::getenv("TMP");
-    if (td == nullptr) td = ".";
-    const std::string tmpdir(td);
-    FILE* f = std::fopen((tmpdir + "/iq1s_engine.bin").c_str(), "wb");
+    FILE* f = std::fopen("C:\\Users\\Bge\\AppData\\Local\\Temp\\iq1s_engine.bin", "wb");
     if (f) {
         std::fwrite(buf.data(), sizeof(float),
                     static_cast<size_t>(w.n_in) * done, f);
@@ -60,7 +55,7 @@ int main(int argc, char** argv) {
                     (long long)(w.n_in * done));
     }
 
-    f = std::fopen((tmpdir + "/iq1s_raw.bin").c_str(), "wb");
+    f = std::fopen("C:\\Users\\Bge\\AppData\\Local\\Temp\\iq1s_raw.bin", "wb");
     if (f) {
         std::fwrite(w.data, 1, static_cast<size_t>(bytes), f);
         std::fclose(f);

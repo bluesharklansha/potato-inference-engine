@@ -8,7 +8,7 @@
 //   <prefix>_o.bin     n_heads * head_dim    float32  (C++ 算出的输出)
 //   <prefix>_meta.txt  文本，记录 n_heads/head_dim/total_kv/all_width/scale/compress_ratio/pos
 //
-// 然后由外部 numpy 脚本读入（未随仓库发布），按其参考逻辑重算，
+// 然后由 numpy_ref_sparse_attn.py 读入，用官方 kernel.py 的逻辑重算，
 // 逐元素对比 o.bin。这是唯一能确定 C++ 实现是否与官方一致的方法。
 //
 // 本文件不含逻辑，只是说明；实际 dump 在 attention_forward.cpp 里。
@@ -21,6 +21,6 @@ int main() {
     std::printf("  $env:DSV41_GPUS='1'\n");
     std::printf("  .\\build\\dsv41_e2e_test.exe <shards> --gen 1\n\n");
     std::printf("产出：\n");
-    std::printf("  <dump-dir>_L00_q.bin / _kv.bin / _sink.bin / _idx.bin / _o.bin / _meta.txt\n");
+    std::printf("  F:\\tmp\\attn_L00_q.bin / _kv.bin / _sink.bin / _idx.bin / _o.bin / _meta.txt\n");
     return 0;
 }

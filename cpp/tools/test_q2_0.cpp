@@ -1,7 +1,7 @@
 // ============================================================================
 // test_q2_0.cpp -- Q2_0（GGML 类型 42）解码器自检
 //
-// 权威依据：llama.cpp 的 ggml/
+// 权威依据：third_party/llama.cpp/ggml/
 //   ggml-common.h  #define QK2_0 64
 //                  struct { ggml_half d; uint8_t qs[QK2_0/4]; }  // 18 B
 //   ggml-quants.c  y[j] = (((qs[j/4] >> ((j%4)*2)) & 3) - 1) * d

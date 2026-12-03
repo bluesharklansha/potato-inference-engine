@@ -76,6 +76,17 @@ cudaError_t gemv_q6k_multi(const BlockQ6K* weights, const float* x, float* y,
 cudaError_t gemv_q5k(const BlockQ5K* weights, const float* x, float* y,
                      int32_t n_rows, int32_t n_cols, cudaStream_t stream = 0);
 
+/// x-batched Q5_K：一批 n_tok 个 token 共用同一份权重，权重流量降为 1/T。
+///
+///   x 布局 [n_tok][n_cols]（row-major，token 一行）
+///   y 布局 [n_tok][n_rows]
+///
+/// 每个 (token, row) 的累加次序与 gemv_q5k 完全一致 -> 结果逐位相同。
+/// 用途：prefill 时把 attention 投影从「每 token 读一遍权重」变成「读一遍算 4 个」。
+cudaError_t gemv_q5k_batched(const BlockQ5K* weights, const float* x, float* y,
+                             int32_t n_rows, int32_t n_cols, int32_t n_tok,
+                             cudaStream_t stream = 0);
+
 /// 单行反量化（供测试比对）
 cudaError_t dequant_q6k_row(const BlockQ6K* src, float* dst, int32_t n_cols,
                             cudaStream_t stream = 0);

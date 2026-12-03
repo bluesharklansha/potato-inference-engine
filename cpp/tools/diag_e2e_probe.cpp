@@ -56,15 +56,7 @@ static ModelParams make_params(int32_t vocab) {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    // 日志写到系统临时目录（原来是硬编码的绝对路径，换机器就跑不通）
-    {
-        const char* td = std::getenv("TEMP");
-        if (td == nullptr) td = std::getenv("TMP");
-        if (td == nullptr) td = ".";
-        std::string lp(td);
-        lp += "/probe_log.txt";
-        g_log = std::fopen(lp.c_str(), "w");
-    }
+    g_log = std::fopen("C:\\Users\\Bge\\AppData\\Local\\Temp\\probe_log.txt", "w");
     if (argc < 5) {
         lg("usage: %s <p1> <p2> <p3> <p4> [--gpu D...] [--runs N]\n", argv[0]);
         return 2;

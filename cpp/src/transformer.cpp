@@ -1,9 +1,11 @@
-﻿// ============================================================================
+// ============================================================================
 // transformer.cpp
 // ============================================================================
 #include "transformer.hpp"
 
 #include "block_forward.hpp"
+#include "cuda/gemv_q8.cuh"
+#include "cuda/gemv_qk.cuh"
 
 #include <chrono>
 #include <climits>
@@ -258,9 +260,55 @@ bool Transformer::load(const GgufLoader& loader, const ModelParams& p,
             }
         }
 
+        // ---- 按实际模型算出「一个专家张量最大占多少字节」----
+        //
+        // 用户方案：加载阶段就把当前模型的**最大**专家找出来，留一个这么大的
+        // 槽就够了，其余显存按这个尺寸尽量多装专家。
+        // 因为 V4.1 Flash 做了专家均衡，找不找出热点专家都无所谓。
+        //
+        // 为什么必须这么算（原来的坑）：槽大小是写死的常量
+        //   decode 路径 4 MiB / 批量路径 3 MiB
+        // 而实际张量是 2.90~3.04 MiB（IQ2_XS，2304 行 x 5120 宽）。
+        // 3.04 > 3，于是批量路径建的池**永远**报
+        //   "ResidentPool: 专家字节超槽容量"
+        // 与卡上还剩多少显存完全无关 —— 槽大小是先切好的，装不下就是装不下。
+        auto calc_max_expert_bytes = [&]() -> int64_t {
+            int64_t mx = 0;
+            for (size_t li = 0; li < layers_.size(); ++li) {
+                int32_t ne = 384;
+                if (li < block_params_.size() &&
+                    block_params_[li].ffn.n_experts > 0) {
+                    ne = block_params_[li].ffn.n_experts;
+                }
+                const QuantWeight* W[3] = {&layers_[li].ffn.gate_exps,
+                                           &layers_[li].ffn.up_exps,
+                                           &layers_[li].ffn.down_exps};
+                for (int32_t t2 = 0; t2 < 3; ++t2) {
+                    const QuantWeight& q = *W[t2];
+                    const int64_t rb = q.row_bytes();
+                    if (rb <= 0 || q.n_out <= 0 || ne <= 0) continue;
+                    const int64_t rpe = q.n_out / ne;
+                    const int64_t b = rpe * rb;
+                    if (b > mx) mx = b;
+                }
+            }
+            // 兜底：权重还没载入时给 4 MiB（decode 路径一直用的值，够 IQ2_XS）
+            if (mx <= 0) mx = 4LL << 20;
+            // 向上对齐到 64 KiB，给对齐/填充留余量
+            return ((mx + (64 << 10) - 1) / (64 << 10)) * (64 << 10);
+        };
+
+        {
+            const int64_t mb = calc_max_expert_bytes();
+            std::fprintf(stderr,
+                         "[POOL] 模型最大专家张量 -> 槽 %.2f MiB（按实际模型算，"
+                         "不是写死常量）\n",
+                         static_cast<double>(mb) / (1024.0 * 1024.0));
+        }
+
         ResidentConfig rc;
         rc.device = expert_dev;
-        rc.slot_bytes = 4LL << 20;   // 4 MiB / 槽
+        rc.slot_bytes = calc_max_expert_bytes();
         // 常驻池不能把显存吃光：ExpertStream 还要在每张卡上
         // 分配 d_w_（slot_bytes * 2 = 32 MiB）和几块输入输出缓冲。
         //
@@ -596,7 +644,34 @@ bool Transformer::load(const GgufLoader& loader, const ModelParams& p,
         // 加上 8 组独立缓冲和 float 工作区；加上常驻池是最后一块
         // （多占无益，少占致命），所以宁可留宽。
         constexpr int64_t kReserve = 768LL << 20;
-        constexpr int64_t kSlotBytes = 3LL << 20;
+        // 槽大小 = **实际模型里最大的专家张量**。
+        //
+        // 为什么不用写死的 3 MiB：实际张量 3.04 MiB（IQ2_XS，2304x5120），
+        // 3.04 > 3 会让池永远报「专家字节超槽容量」，与剩余显存无关。
+        //
+        // 为什么这等价于「只留一个槽、其余按实际大小装」：
+        // V4.1 每个专家张量尺寸相同，offset[i] = i * max_bytes 就是紧排，
+        // 不会因为槽按最大尺寸切而浪费。
+        int64_t kSlotBytes = 0;
+        for (size_t li = 0; li < layers_.size(); ++li) {
+            int32_t ne = 384;
+            if (li < block_params_.size() &&
+                block_params_[li].ffn.n_experts > 0) {
+                ne = block_params_[li].ffn.n_experts;
+            }
+            const QuantWeight* W[3] = {&layers_[li].ffn.gate_exps,
+                                       &layers_[li].ffn.up_exps,
+                                       &layers_[li].ffn.down_exps};
+            for (int32_t t2 = 0; t2 < 3; ++t2) {
+                const QuantWeight& q = *W[t2];
+                const int64_t rb = q.row_bytes();
+                if (rb <= 0 || q.n_out <= 0 || ne <= 0) continue;
+                const int64_t b = (q.n_out / ne) * rb;
+                if (b > kSlotBytes) kSlotBytes = b;
+            }
+        }
+        if (kSlotBytes <= 0) kSlotBytes = 4LL << 20;
+        kSlotBytes = ((kSlotBytes + (64 << 10) - 1) / (64 << 10)) * (64 << 10);
 
         std::fprintf(stderr, "[POOL] per-card 循环: multi_streams=%zu gpu_devices=%zu\n",
                      multi_streams_.size(), p.gpu_devices.size());
@@ -975,7 +1050,15 @@ bool Transformer::load(const GgufLoader& loader, const ModelParams& p,
                                  done / 1073741824.0, total / 1073741824.0,
                                  sec);
                 }
-            });
+            },
+            // 预热上限（字节）。启动脚本按「可用内存 - 2 GB 余量」算好传进来；
+            // 不设或 <=0 表示不封顶（危险，本机无页面文件时不要这么用）。
+            [&]() -> int64_t {
+                const char* g = std::getenv("DSV41_WARM_MAX_GIB");
+                if (g == nullptr) return -1;
+                const double gib = std::atof(g);
+                return gib > 0.0 ? static_cast<int64_t>(gib * 1073741824.0) : -1;
+            }());
         const double sec = std::chrono::duration<double>(
                                std::chrono::steady_clock::now() - _tw)
                                .count();
@@ -999,6 +1082,649 @@ int32_t Transformer::ratios_of(int32_t layer) {
     // kRatios 有 43 项，前 40 对应主层
     if (layer < 0 || layer >= 40) return 0;
     return kRatios[layer];
+}
+
+
+// ---------------------------------------------------------------------------
+// 批量 prefill：n 个 token 一次前向，MoE 走专家并集
+// ---------------------------------------------------------------------------
+bool Transformer::forward_prefill_batch(const int32_t* tokens, int32_t n,
+                                        int64_t pos0, float* logits_last,
+                                        std::string* error) {
+    if (!ready()) {
+        if (error) *error = "未就绪";
+        return false;
+    }
+    if (tokens == nullptr || n <= 0 || logits_last == nullptr) {
+        if (error) *error = "forward_prefill_batch 参数为空";
+        return false;
+    }
+    if (pos0 < 0 || pos0 + n > p_.max_seq_len) {
+        if (error) *error = "forward_prefill_batch 位置越界";
+        return false;
+    }
+
+    const int32_t hc = p_.hc_mult;
+    const int32_t dim = p_.dim;
+    const size_t hcdim = static_cast<size_t>(hc) * dim;
+
+    // ---- 每个 token 的独立状态（层间复用，不按层复制）----
+    std::vector<std::vector<float>> st(static_cast<size_t>(n));
+    std::vector<std::vector<float>> pm(static_cast<size_t>(n));
+    std::vector<std::vector<float>> pmn(static_cast<size_t>(n));
+    std::vector<BlockWorkspace> bws(static_cast<size_t>(n));
+    std::vector<std::vector<float>> moe_in(static_cast<size_t>(n));
+    std::vector<std::vector<float>> moe_out(static_cast<size_t>(n));
+
+    // ---- 1. embedding + token_ids ----
+    for (int32_t t = 0; t < n; ++t) {
+        if (!embedding_lookup(embed_, tokens[t], collapsed_.data(), &row_buf_)) {
+            if (error) *error = "prefill: embedding 失败";
+            return false;
+        }
+        st[static_cast<size_t>(t)].assign(hcdim, 0.0f);
+        for (int32_t j = 0; j < hc; ++j) {
+            std::memcpy(st[static_cast<size_t>(t)].data() +
+                            static_cast<size_t>(j) * dim,
+                        collapsed_.data(),
+                        static_cast<size_t>(dim) * sizeof(float));
+        }
+        pm[static_cast<size_t>(t)].assign(static_cast<size_t>(hc), 0.0f);
+        pmn[static_cast<size_t>(t)].assign(static_cast<size_t>(hc), 0.0f);
+        make_identity_pre_mix(pm[static_cast<size_t>(t)].data(), hc);
+        moe_in[static_cast<size_t>(t)].assign(static_cast<size_t>(dim), 0.0f);
+        moe_out[static_cast<size_t>(t)].assign(static_cast<size_t>(dim), 0.0f);
+        token_ids_[static_cast<size_t>(pos0 + t)] =
+            hasher_.map_token(tokens[t]);
+    }
+
+    // 跨 token 共享的 index_k_table：统一用 token 0 的那张。
+    // 注意：必须在 reserve() 之后取 —— 否则 vector 还是空的，data() 是 nullptr，
+    // attention 会回落到「每个 token 自己的表」，导致只有 1 个位置有效
+    // （层 20 写、24/28/32/36 读，读到的全是垃圾）。
+    // 所以这里只声明，实际取在层循环里（见下）。
+
+    // 逐层进度点（DSV41_PF_TRACE=1）：批量 prefill 要跑 40 层，
+    // 出问题时必须能看出卡在第几层、哪一段，否则只能猜是不是卡死。
+    static const bool kPfTrace = std::getenv("DSV41_PF_TRACE") != nullptr;
+
+    // ---- 2. 逐层：pre_moe(逐token) -> moe_batch(一批) -> post_moe(逐token) ----
+    for (int32_t l = 0; l < p_.n_layers; ++l) {
+        const auto t_layer = std::chrono::steady_clock::now();
+        if (kPfTrace) {
+            std::fprintf(stderr, "[PF] layer %2d 前半开始\n", l);
+            std::fflush(stderr);
+        }
+        auto& bp = block_params_[static_cast<size_t>(l)];
+        auto& lw = layers_[static_cast<size_t>(l)];
+
+        // 共享 index 表：先让 token 0 的工作区按本层参数 reserve，再取指针
+        bws[0].reserve(bp);
+        float* shared_index_k = bws[0].index_k_table.empty()
+                                    ? nullptr
+                                    : bws[0].index_k_table.data();
+
+        // index_k_table 的静态映射（与单 token 路径一致，只是表是共享的）
+        bp.attn.index_source_layer = -1;
+        bp.attn.index_source_table = shared_index_k;
+        if (l < static_cast<int32_t>(index_source_of_.size())) {
+            const int32_t src = index_source_of_[static_cast<size_t>(l)];
+            if (src >= 0 && src < p_.n_layers) {
+                bp.attn.index_source_layer = src;
+            }
+        }
+
+        // ---- S1：attention 输入投影批量化 ----
+        //
+        // wq_a(6.6MB) / wq_b(27.5MB) / wkv(2.7MB) 合计 36.8 MB/层权重。
+        // 逐 token 各读一遍；用 x-batched 内核读一遍算 n 个 token。
+        // 输入是 rms_norm(hc_pre(stream, pre_mix), attn_norm)。
+        //
+        // 每条 CUDA 调用都查返回码：一旦前面出错，上下文会变成 sticky error，
+        // 之后连 cudaMalloc 都会失败（上次就是这样，表现为"MoE 设备缓冲分配失败"）。
+        std::vector<float> h_qr, h_q, h_kv;
+        int32_t s1_nra = 0, s1_nrb = 0, s1_nrk = 0;
+        {
+            static const bool kS1 = std::getenv("DSV41_NO_S1") == nullptr;
+            static int s1_dbg = 0;
+            const auto& aw = lw.attn;
+            const bool have_gpu = aw.wq_a.gpu != nullptr &&
+                                  aw.wq_b.gpu != nullptr && aw.wkv.gpu != nullptr;
+            // 内核只支持 Q8_0(8) 与 Q5_K(13)
+            const bool types_ok = aw.wq_a.type_id == 8 && aw.wq_b.type_id == 13 &&
+                                  aw.wkv.type_id == 8;
+            const int32_t nr_a = static_cast<int32_t>(aw.wq_a.n_out);
+            const int32_t nc_a = static_cast<int32_t>(aw.wq_a.n_in);
+            const int32_t nr_b = static_cast<int32_t>(aw.wq_b.n_out);
+            const int32_t nc_b = static_cast<int32_t>(aw.wq_b.n_in);
+            const int32_t nr_k = static_cast<int32_t>(aw.wkv.n_out);
+            const int32_t nc_k = static_cast<int32_t>(aw.wkv.n_in);
+            const bool dims_ok = nc_a == dim && nc_b == nr_a && nc_k == dim;
+            if (kPfTrace && l == 0 && s1_dbg < 2) {
+                ++s1_dbg;
+                std::fprintf(stderr,
+                             "[S1] 探测 gpu=%d types=%d(type=%d/%d/%d) dims=%d"
+                             "(n_in=%d/%d/%d dim=%d)\n",
+                             have_gpu, types_ok, aw.wq_a.type_id, aw.wq_b.type_id,
+                             aw.wkv.type_id, dims_ok, nc_a, nc_b, nc_k, dim);
+                std::fflush(stderr);
+            }
+            if (kS1 && have_gpu && types_ok && dims_ok) {
+                // 在权重所在卡上分配（上一层的共享专家会把设备留在另一张卡）
+                (void)cudaSetDevice(aw.wq_a.gpu->device);
+                std::vector<float> xin(static_cast<size_t>(n) * dim);
+                std::vector<float> tmp(static_cast<size_t>(dim));
+                for (int32_t t = 0; t < n; ++t) {
+                    hc_pre(st[static_cast<size_t>(t)].data(), hc, dim,
+                           pm[static_cast<size_t>(t)].data(), tmp.data());
+                    rms_norm(tmp.data(), lw.attn_norm.data(),
+                             xin.data() + static_cast<int64_t>(t) * dim, dim,
+                             p_.norm_eps);
+                }
+                static float* d_xs = nullptr;
+                static float* d_qr = nullptr;
+                static float* d_q = nullptr;
+                static float* d_kv = nullptr;
+                static size_t cap = 0;
+                const size_t need = static_cast<size_t>(n) * dim;
+                if (cap < need) {
+                    if (d_xs) (void)cudaFree(d_xs);
+                    if (d_qr) (void)cudaFree(d_qr);
+                    if (d_q) (void)cudaFree(d_q);
+                    if (d_kv) (void)cudaFree(d_kv);
+                    d_xs = d_qr = d_q = d_kv = nullptr;
+                    cap = 0;
+                    if (cudaMalloc(&d_xs, need * sizeof(float)) == cudaSuccess &&
+                        cudaMalloc(&d_qr,
+                                   static_cast<size_t>(n) * nr_a *
+                                       sizeof(float)) == cudaSuccess &&
+                        cudaMalloc(&d_q,
+                                   static_cast<size_t>(n) * nr_b *
+                                       sizeof(float)) == cudaSuccess &&
+                        cudaMalloc(&d_kv,
+                                   static_cast<size_t>(n) * nr_k *
+                                       sizeof(float)) == cudaSuccess) {
+                        cap = need;
+                    } else {
+                        if (kPfTrace && s1_dbg < 4) {
+                            std::fprintf(stderr, "[S1] 分配失败: %s\n",
+                                         cudaGetErrorString(cudaGetLastError()));
+                            std::fflush(stderr);
+                        }
+                        if (d_xs) { (void)cudaFree(d_xs); d_xs = nullptr; }
+                        if (d_qr) { (void)cudaFree(d_qr); d_qr = nullptr; }
+                        if (d_q) { (void)cudaFree(d_q); d_q = nullptr; }
+                        if (d_kv) { (void)cudaFree(d_kv); d_kv = nullptr; }
+                    }
+                }
+                bool ok = cap >= need;
+                cudaStream_t sx = matvec_stream();
+                const char* stage = "upload";
+                if (ok) {
+                    ok = cudaMemcpyAsync(d_xs, xin.data(), need * sizeof(float),
+                                         cudaMemcpyHostToDevice, sx) == cudaSuccess;
+                }
+                if (ok) {
+                    stage = "wq_a";
+                    ok = cuda::gemv_q8_0_batched(
+                             static_cast<const cuda::BlockQ8_0G*>(
+                                 aw.wq_a.gpu->device_ptr),
+                             d_xs, d_qr, nr_a, nc_a, n, sx) == cudaSuccess;
+                }
+                if (ok) {
+                    stage = "d2h_qr";
+                    h_qr.assign(static_cast<size_t>(n) * nr_a, 0.0f);
+                    ok = cudaMemcpyAsync(h_qr.data(), d_qr,
+                                         h_qr.size() * sizeof(float),
+                                         cudaMemcpyDeviceToHost, sx) == cudaSuccess;
+                }
+                if (ok) {
+                    stage = "sync1";
+                    ok = cudaStreamSynchronize(sx) == cudaSuccess;
+                }
+                if (ok) {
+                    for (int32_t t = 0; t < n; ++t) {
+                        rms_norm(h_qr.data() + static_cast<int64_t>(t) * nr_a,
+                                 aw.q_norm.data(),
+                                 h_qr.data() + static_cast<int64_t>(t) * nr_a,
+                                 nr_a, p_.norm_eps);
+                    }
+                    stage = "h2d_qr";
+                    ok = cudaMemcpyAsync(d_qr, h_qr.data(),
+                                         h_qr.size() * sizeof(float),
+                                         cudaMemcpyHostToDevice, sx) == cudaSuccess;
+                }
+                if (ok) {
+                    stage = "wq_b";
+                    ok = cuda::gemv_q5k_batched(
+                             static_cast<const cuda::BlockQ5K*>(
+                                 aw.wq_b.gpu->device_ptr),
+                             d_qr, d_q, nr_b, nc_b, n, sx) == cudaSuccess;
+                }
+                if (ok) {
+                    stage = "wkv";
+                    ok = cuda::gemv_q8_0_batched(
+                             static_cast<const cuda::BlockQ8_0G*>(
+                                 aw.wkv.gpu->device_ptr),
+                             d_xs, d_kv, nr_k, nc_k, n, sx) == cudaSuccess;
+                }
+                if (ok) {
+                    stage = "d2h_out";
+                    h_q.assign(static_cast<size_t>(n) * nr_b, 0.0f);
+                    h_kv.assign(static_cast<size_t>(n) * nr_k, 0.0f);
+                    ok = cudaMemcpyAsync(h_q.data(), d_q,
+                                         h_q.size() * sizeof(float),
+                                         cudaMemcpyDeviceToHost, sx) == cudaSuccess &&
+                         cudaMemcpyAsync(h_kv.data(), d_kv,
+                                         h_kv.size() * sizeof(float),
+                                         cudaMemcpyDeviceToHost, sx) == cudaSuccess;
+                }
+                if (ok) {
+                    stage = "sync2";
+                    ok = cudaStreamSynchronize(sx) == cudaSuccess;
+                }
+                if (ok) {
+                    for (int32_t t = 0; t < n; ++t) {
+                        rms_norm(h_kv.data() + static_cast<int64_t>(t) * nr_k,
+                                 aw.kv_norm.data(),
+                                 h_kv.data() + static_cast<int64_t>(t) * nr_k,
+                                 nr_k, p_.norm_eps);
+                    }
+                    s1_nra = nr_a;
+                    s1_nrb = nr_b;
+                    s1_nrk = nr_k;
+                } else {
+                    if (kPfTrace && s1_dbg < 6) {
+                        ++s1_dbg;
+                        std::fprintf(stderr, "[S1] 失败于 %s: %s（回落逐 token）\n",
+                                     stage, cudaGetErrorString(cudaGetLastError()));
+                        std::fflush(stderr);
+                    }
+                    h_qr.clear();
+                    h_q.clear();
+                    h_kv.clear();
+                }
+            }
+        }
+        const bool s1_ready =
+            s1_nra > 0 && !h_qr.empty() && !h_q.empty() && !h_kv.empty();
+
+        // 共享的 MoE 工作区（配置与单 token 路径的 ffn_ws 一致）
+        MoeWorkspace batch_ws;
+        batch_ws.expert_stream =
+            use_expert_stream_ ? &expert_stream_ : nullptr;
+        if (!multi_streams_.empty()) {
+            batch_ws.expert_streams.reserve(multi_streams_.size());
+            for (auto& sp : multi_streams_) batch_ws.expert_streams.push_back(sp.get());
+        } else if (use_expert_stream_) {
+            batch_ws.expert_streams.push_back(&expert_stream_);
+        }
+        batch_ws.sharded = sharded_.ready() ? &sharded_ : nullptr;
+        batch_ws.last_layer = l;
+        batch_ws.expert_cache = expert_cache_.ready() ? &expert_cache_ : nullptr;
+        batch_ws.heat = &heat_;
+        if (resident_.ready()) batch_ws.resident_pool = &resident_;
+
+        for (int32_t t = 0; t < n; ++t) {
+            const int64_t pos = pos0 + t;
+            auto& s = st[static_cast<size_t>(t)];
+            if (kPfTrace) {
+                std::fprintf(stderr, "[PF] layer %2d tok %d 循环开始\n", l, t);
+                std::fflush(stderr);
+            }
+            // engram 注入（只有 engram_layer_ids 里的层有）
+            if (engram_weights_[static_cast<size_t>(l)].valid()) {
+                if (kPfTrace) {
+                    std::fprintf(stderr, "[PF] layer %2d tok %d engram begin\n", l, t);
+                    std::fflush(stderr);
+                }
+                const auto _et0 = std::chrono::steady_clock::now();
+                (void)engram_inject_token(
+                    engram_weights_[static_cast<size_t>(l)], engram_params_,
+                    s.data(), hasher_, &engram_cache_, token_ids_.data(), pos,
+                    &engram_ws_, nullptr);
+                block_profile().engram_ms +=
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - _et0).count();
+                if (kPfTrace) {
+                    std::fprintf(stderr, "[PF] layer %2d tok %d engram end\n", l, t);
+                    std::fflush(stderr);
+                }
+            }
+            std::string sub;
+            auto& w = bws[static_cast<size_t>(t)];
+            // per-token 工作区必须配齐到与单 token 路径一致（见本文件
+            // forward_token 里那段）。只挂 expert_stream/last_layer 不够：
+            // MoE 找不到 expert_streams / sharded / expert_cache / heat /
+            // resident_pool 时会退化成 CPU 或直接卡住。
+            w.ffn_ws.expert_stream =
+                use_expert_stream_ ? &expert_stream_ : nullptr;
+            {
+                auto& v = w.ffn_ws.expert_streams;
+                v.clear();
+                if (!multi_streams_.empty()) {
+                    v.reserve(multi_streams_.size());
+                    for (auto& sp : multi_streams_) v.push_back(sp.get());
+                } else if (use_expert_stream_) {
+                    v.push_back(&expert_stream_);
+                }
+            }
+            w.ffn_ws.sharded = sharded_.ready() ? &sharded_ : nullptr;
+            w.ffn_ws.expert_cache =
+                expert_cache_.ready() ? &expert_cache_ : nullptr;
+            w.ffn_ws.heat = &heat_;
+            if (resident_.ready()) w.ffn_ws.resident_pool = &resident_;
+            w.ffn_ws.last_layer = l;
+            // S1：挂上本 token 那一段预投影（未启用则 nullptr，走原路径）
+            if (s1_ready) {
+                bp.attn.pre_qr =
+                    h_qr.data() + static_cast<int64_t>(t) * s1_nra;
+                bp.attn.pre_q = h_q.data() + static_cast<int64_t>(t) * s1_nrb;
+                bp.attn.pre_kv =
+                    h_kv.data() + static_cast<int64_t>(t) * s1_nrk;
+            } else {
+                bp.attn.pre_qr = nullptr;
+                bp.attn.pre_q = nullptr;
+                bp.attn.pre_kv = nullptr;
+            }
+            if (kPfTrace) {
+                std::fprintf(stderr, "[PF] layer %2d pre tok %d begin\n", l, t);
+                std::fflush(stderr);
+            }
+            if (!block_forward_pre_moe(lw, bp, s.data(),
+                                       pm[static_cast<size_t>(t)].data(),
+                                       pmn[static_cast<size_t>(t)].data(), pos,
+                                       &caches_[static_cast<size_t>(l)], &w,
+                                       &sub)) {
+                if (error) *error = "prefill layer " + std::to_string(l) + " pre: " + sub;
+                return false;
+            }
+            if (kPfTrace) {
+                std::fprintf(stderr, "[PF] layer %2d pre tok %d end\n", l, t);
+                std::fflush(stderr);
+            }
+            std::memcpy(moe_in[static_cast<size_t>(t)].data(),
+                        w.norm_out.data(),
+                        static_cast<size_t>(dim) * sizeof(float));
+        }
+
+        // ---- MoE：默认逐 token；DSV41_ENABLE_S2=1 才走专家并集 ----
+        if (kPfTrace) {
+            std::fprintf(stderr, "[PF] layer %2d 前半完成，进 MoE 段\n", l);
+            std::fflush(stderr);
+        }
+        //
+        // 回退路径刻意用**每个 token 自己的 bws[t].ffn_ws**，与单 token 主路径
+        // 完全同构。之前是拿每层新建的共享 batch_ws 去调 moe_forward_token，
+        // 实测第 0 层 530 秒都不结束（GPU 6~18%、温度 36°C、显存恒定），
+        // 根因未定位，所以先走这条确定能跑通的路。
+        static const bool kS2Batch = [] {
+            const char* v = std::getenv("DSV41_ENABLE_S2");
+            return v != nullptr && v[0] != '0' && v[0] != 0;
+        }();
+        static const bool kMoEAb = std::getenv("DSV41_MOE_AB") != nullptr;
+        {
+            auto _t = std::chrono::steady_clock::now();
+            std::string me;
+            bool batch_done = false;
+            if (kS2Batch) {
+                // 打包成 [n][dim] 连续缓冲
+                std::vector<float> in_cat(static_cast<size_t>(n) * dim);
+                std::vector<float> out_cat(static_cast<size_t>(n) * dim, 0.0f);
+                for (int32_t t = 0; t < n; ++t) {
+                    std::memcpy(
+                        in_cat.data() + static_cast<int64_t>(t) * dim,
+                        moe_in[static_cast<size_t>(t)].data(),
+                        static_cast<size_t>(dim) * sizeof(float));
+                }
+                if (moe_forward_batch(lw.ffn, bp.ffn, in_cat.data(), dim, n,
+                                      &batch_ws, out_cat.data(), dim, &me,
+                                      /*include_shared=*/false)) {
+                    // 共享专家逐 token 由这里加，用**该 token 自己的** ffn_ws，
+                    // 与单 token 路径完全同构。交给 moe_forward_batch 用共享
+                    // batch_ws 做会挂死（实测 expert_forward 第一次调用就不返回）。
+                    for (int32_t t = 0; t < n; ++t) {
+                        auto& w = bws[static_cast<size_t>(t)];
+                        std::memcpy(
+                            w.sub_out.data(),
+                            out_cat.data() + static_cast<int64_t>(t) * dim,
+                            static_cast<size_t>(dim) * sizeof(float));
+                        // 共享专家的权重可能不在当前设备上。
+                        //
+                        // gpu_swiglu_ffn 用的是**当前设备**的流，而双卡时
+                        // gpu_store_ 会把张量分卡放置。权重在卡 1、流在卡 0，
+                        // 就会发出跨设备的访存 -> 实测挂死在第一个共享专家
+                        // （单卡不复现，因为只有一张卡）。
+                        // 所以按权重所在设备切卡，做完再切回来。
+                        int32_t dev_prev = -1;
+                        (void)cudaGetDevice(&dev_prev);
+                        const int32_t dev_w =
+                            (lw.ffn.shared.gate.gpu != nullptr)
+                                ? lw.ffn.shared.gate.gpu->device
+                                : dev_prev;
+                        if (kPfTrace) {
+                            std::fprintf(stderr,
+                                         "[PF] 共享专家(调用方) layer %d tok %d "
+                                         "begin dev_prev=%d dev_w=%d\n",
+                                         l, t, dev_prev, dev_w);
+                            std::fflush(stderr);
+                        }
+                        if (dev_w >= 0 && dev_w != dev_prev) {
+                            (void)cudaSetDevice(dev_w);
+                        }
+                        const bool sh_ok = expert_forward(
+                            lw.ffn.shared, bp.ffn,
+                            moe_in[static_cast<size_t>(t)].data(), &w.ffn_ws,
+                            w.ffn_ws.down_out.data(), &me);
+                        // 实验：**不**恢复设备。
+                        //
+                        // gpu_swiglu_ffn 会把当前设备留在权重所在的卡上，
+                        // 而后续 engram / attention 的权重也在同一张卡，
+                        // 它们其实依赖这个"残留"状态。之前强行恢复成卡0，
+                        // 结果第 1 层 engram 的 matvec_quant 直接挂住。
+                        if (kPfTrace) {
+                            int32_t dn = -1;
+                            (void)cudaGetDevice(&dn);
+                            std::fprintf(stderr,
+                                         "[PF] 共享专家后 设备=%d（不恢复，原 %d）\n",
+                                         dn, dev_prev);
+                            std::fflush(stderr);
+                        }
+                        if (!sh_ok) {
+                            if (error) {
+                                *error = "prefill layer " + std::to_string(l) +
+                                         " 共享专家 tok " +
+                                         std::to_string(t) + ": " + me;
+                            }
+                            return false;
+                        }
+                        if (kPfTrace) {
+                            std::fprintf(stderr,
+                                         "[PF] 共享专家(调用方) layer %d tok %d end\n",
+                                         l, t);
+                            std::fflush(stderr);
+                        }
+                        for (int32_t i = 0; i < dim; ++i) {
+                            w.sub_out[static_cast<size_t>(i)] +=
+                                w.ffn_ws.down_out[static_cast<size_t>(i)];
+                        }
+                    }
+                    // 同运行内 A/B：并集结果 vs 逐 token 结果。
+                    //
+                    // 跨运行比较没意义（l2 会随环境漂），而这里两者吃的是
+                    // 完全相同的输入 moe_in[t]，所以差异只能来自算法本身。
+                    // DSV41_MOE_AB=1 打开；只用于验证，默认不走。
+                    if (kMoEAb) {
+                        double worst = 0.0;
+                        int32_t worst_t = -1, worst_i = -1;
+                        for (int32_t t = 0; t < n; ++t) {
+                            MoeWorkspace tmp;
+                            tmp.reserve(bp.ffn);
+                            auto& src = bws[static_cast<size_t>(t)].ffn_ws;
+                            tmp.expert_stream = src.expert_stream;
+                            tmp.expert_streams = src.expert_streams;
+                            tmp.sharded = src.sharded;
+                            tmp.expert_cache = src.expert_cache;
+                            tmp.heat = src.heat;
+                            tmp.resident_pool = src.resident_pool;
+                            tmp.last_layer = l;
+                            std::vector<float> ref(
+                                static_cast<size_t>(dim), 0.0f);
+                            std::string e_ab;
+                            if (!moe_forward_token(
+                                    lw.ffn, bp.ffn,
+                                    moe_in[static_cast<size_t>(t)].data(), &tmp,
+                                    ref.data(), &e_ab)) {
+                                std::fprintf(stderr,
+                                             "[AB] layer %d tok %d 逐 token 失败: %s\n",
+                                             l, t, e_ab.c_str());
+                                break;
+                            }
+                            auto& got = bws[static_cast<size_t>(t)].sub_out;
+                            for (int32_t i = 0; i < dim; ++i) {
+                                const double d =
+                                    std::fabs(static_cast<double>(
+                                                  got[static_cast<size_t>(i)]) -
+                                              static_cast<double>(
+                                                  ref[static_cast<size_t>(i)]));
+                                if (d > worst) {
+                                    worst = d;
+                                    worst_t = t;
+                                    worst_i = i;
+                                }
+                            }
+                        }
+                        std::fprintf(stderr,
+                                     "[AB] layer %d 并集 vs 逐token 最大差 %.4e "
+                                     "(tok=%d idx=%d)\n",
+                                     l, worst, worst_t, worst_i);
+                        std::fflush(stderr);
+                    }
+
+                    // 探针：共享专家做完后，分别在两张卡上各做一次最小
+                    // CUDA 往返（malloc + memsetAsync + streamSync）。
+                    // 目的：区分「整张卡的上下文被挂住」和「只有 attention 挂」。
+                    if (kPfTrace) {
+                        int32_t dp = -1;
+                        (void)cudaGetDevice(&dp);
+                        std::fprintf(stderr, "[PF] 探针 当前设备=%d\n", dp);
+                        for (int32_t d = 0; d < 2; ++d) {
+                            if (cudaSetDevice(d) != cudaSuccess) {
+                                std::fprintf(stderr, "[PF] 探针 dev%d setDevice 失败\n", d);
+                                std::fflush(stderr);
+                                continue;
+                            }
+                            float* pb = nullptr;
+                            cudaError_t e = cudaMalloc(&pb, 256);
+                            std::fprintf(stderr, "[PF] 探针 dev%d malloc=%s\n", d,
+                                         cudaGetErrorString(e));
+                            std::fflush(stderr);
+                            if (e == cudaSuccess) {
+                                e = cudaMemsetAsync(pb, 0, 256, matvec_stream());
+                                std::fprintf(stderr, "[PF] 探针 dev%d memset=%s\n", d,
+                                             cudaGetErrorString(e));
+                                std::fflush(stderr);
+                                e = cudaStreamSynchronize(matvec_stream());
+                                std::fprintf(stderr, "[PF] 探针 dev%d sync=%s\n", d,
+                                             cudaGetErrorString(e));
+                                std::fflush(stderr);
+                                (void)cudaFree(pb);
+                            }
+                        }
+                        (void)cudaSetDevice(dp);
+                        std::fprintf(stderr, "[PF] 探针 结束\n");
+                        std::fflush(stderr);
+                    }
+                    // 计算区的所有权在本层最后一步这里结束
+                    if (batch_ws.resident_pool != nullptr) {
+                        batch_ws.resident_pool->release_compute_zone();
+                    }
+                    batch_done = true;
+                } else {
+                    // 并集路径不可用 -> 回退逐 token。
+                    // 这是设计好的路径，不是异常：moe_forward_batch 现在已经
+                    // 不再自己递归回退（拿同一个 ws 递归调 moe_forward_token
+                    // 会卡死），回退的责任交回调用方。
+                    if (kPfTrace) {
+                        std::fprintf(stderr,
+                                     "[PF] layer %2d 并集不可用，回退逐 token：%s\n",
+                                     l, me.c_str());
+                        std::fflush(stderr);
+                    }
+                    if (error) error->clear();
+                }
+            }
+            if (!batch_done) {
+                for (int32_t t = 0; t < n; ++t) {
+                    if (kPfTrace) {
+                        std::fprintf(stderr,
+                                     "[PF] layer %2d tok %d moe begin\n", l, t);
+                        std::fflush(stderr);
+                    }
+                    auto& w = bws[static_cast<size_t>(t)];
+                    if (!moe_forward_token(
+                            lw.ffn, bp.ffn,
+                            moe_in[static_cast<size_t>(t)].data(), &w.ffn_ws,
+                            w.sub_out.data(), &me)) {
+                        if (error) {
+                            *error = "prefill layer " + std::to_string(l) +
+                                     " moe tok " + std::to_string(t) + ": " + me;
+                        }
+                        return false;
+                    }
+                    if (kPfTrace) {
+                        std::fprintf(stderr,
+                                     "[PF] layer %2d tok %d moe end\n", l, t);
+                        std::fflush(stderr);
+                    }
+                }
+            }
+            block_profile().moe_ms +=
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - _t).count();
+        }
+
+        // ---- 后半段（逐 token）----
+        for (int32_t t = 0; t < n; ++t) {
+            const int64_t pos = pos0 + t;
+            auto& s = st[static_cast<size_t>(t)];
+            std::string sub;
+            auto& w = bws[static_cast<size_t>(t)];
+            if (!block_forward_post_moe(lw, bp, s.data(),
+                                        pm[static_cast<size_t>(t)].data(),
+                                        pmn[static_cast<size_t>(t)].data(), pos,
+                                        &caches_[static_cast<size_t>(l)], &w,
+                                        &sub)) {
+                if (error) *error = "prefill layer " + std::to_string(l) + " post: " + sub;
+                return false;
+            }
+            std::memcpy(pm[static_cast<size_t>(t)].data(),
+                        pmn[static_cast<size_t>(t)].data(),
+                        static_cast<size_t>(hc) * sizeof(float));
+        }
+        if (kPfTrace) {
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_layer).count();
+            std::fprintf(stderr, "[PF] layer %2d/%d  %9.1f ms  n=%d\n", l,
+                         p_.n_layers, ms, n);
+            std::fflush(stderr);
+        }
+    }
+
+    // ---- 3. 只有最后一个 token 需要 collapse + norm + head ----
+    {
+        const int32_t t = n - 1;
+        auto& s = st[static_cast<size_t>(t)];
+        hc_pre(s.data(), hc, dim, pm[static_cast<size_t>(t)].data(),
+               collapsed_.data());
+        rms_norm(collapsed_.data(), output_norm_.data(), normed_.data(), dim,
+                 p_.norm_eps);
+        if (!lm_head(head_, normed_.data(), logits_last, &row_buf_)) {
+            if (error) *error = "prefill: lm_head 失败";
+            return false;
+        }
+    }
+    return true;
 }
 
 bool Transformer::forward_token(int32_t token_id, int64_t pos, float* logits,

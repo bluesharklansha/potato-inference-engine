@@ -180,6 +180,7 @@ add_library(dsv41_core STATIC
   src/mhc.cpp
   src/moe.cpp
   src/moe_forward.cpp
+  src/moe_union.cpp
   src/ops.cpp
   src/placement.cpp
   src/prefill.cpp
@@ -395,6 +396,8 @@ if(DSV41_WITH_CUDA)
     src/cuda/gemv_q8.cu
   src/cuda/gemv_qk.cu
   src/cuda/gemv_q6k_multi.cu
+  src/cuda/gemv_qk_xb.cu
+  src/cuda/gemv_q8_xb.cu
     src/cuda/iq1s.cu
     src/cuda/moe_kernels.cu
   )
@@ -435,6 +438,19 @@ if(DSV41_WITH_CUDA)
   # 目标名加 _cu 后缀：已有的 diag_gemv_bench(tools/diag_gemv_bench.cpp)
   # 需要真实 GGUF，两者不是一回事，CMake 也不允许同名目标。
   pie_add_tool(diag_gemv_bench_cu tools/diag_gemv_bench.cu)
+pie_add_tool(diag_multi_x_verify tools/diag_multi_x_verify.cpp)
+if(TARGET diag_multi_x_verify)
+  target_link_libraries(diag_multi_x_verify PRIVATE dsv41_core dsv41_cuda)
+endif()
+pie_add_tool(diag_union_sim tools/diag_union_sim.cpp)
+if(TARGET diag_union_sim)
+  target_link_libraries(diag_union_sim PRIVATE dsv41_core)
+endif()
+pie_add_tool(diag_xb_verify tools/diag_xb_verify.cpp)
+if(TARGET diag_xb_verify)
+  target_link_libraries(diag_xb_verify PRIVATE dsv41_cuda)
+endif()
+
   if(TARGET diag_gemv_bench_cu)
   target_link_libraries(diag_gemv_bench_cu PRIVATE dsv41_cuda)
   set_target_properties(diag_gemv_bench_cu PROPERTIES

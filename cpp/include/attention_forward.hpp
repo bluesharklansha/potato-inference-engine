@@ -146,6 +146,17 @@ struct AttnParams {
     /// 来源层号（仅用于诊断，-1 表示无 indexer）
     int32_t index_source_layer = -1;
 
+    /// ---- 批量 prefill：预投影（可选）----
+    ///
+    /// 非空时 attn_forward_token **跳过** wq_a / wq_b / wkv 三个 GEMV，
+    /// 直接用调用方算好的结果。三个投影合计 36.8 MB/层权重，
+    /// 批量路径用 x-batched 内核把权重流量降为 1/n。
+    /// pre_qr 要求已做过 q_norm；pre_kv 要求已做过 kv_norm。
+    /// 单 token decode 路径保持 nullptr，行为完全不变。
+    const float* pre_qr = nullptr;   // [q_lora_rank]
+    const float* pre_q = nullptr;    // [n_heads * head_dim]
+    const float* pre_kv = nullptr;   // [head_dim]
+
     [[nodiscard]] int32_t nope_head_dim() const noexcept {
         return head_dim - rope_head_dim;
     }

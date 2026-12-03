@@ -139,9 +139,17 @@ public:
     /// 所以预热后应避免再分配大块内存。
     ///
     /// on_progress(bytes_done, bytes_total, shard_index) 可为空。
+    ///
+    /// max_bytes > 0 时**预热到该字节数就停**，剩下的页留在磁盘上（L5）。
+    ///
+    /// 为什么要这个上限（用户的分层模型 L1~L6）：
+    ///   L1 满了去 L2，L2 满了去 L3（留预留空间），L3 满了或没有去 L4，
+    ///   L4 满了或没有去 L5。所以预热不是"全读进来"，而是"能装多少装多少"，
+    ///   装到系统只剩 2 GB 就必须停 —— 这台机器没开页面文件，吃到底会出事。
     int64_t warm_up_all(
         const std::function<void(int64_t, int64_t, int32_t)>& on_progress =
-            nullptr) const;
+            nullptr,
+        int64_t max_bytes = -1) const;
 
     [[nodiscard]] const LoadStats& stats() const noexcept { return stats_; }
     [[nodiscard]] const std::vector<ShardInfo>& shards() const noexcept {

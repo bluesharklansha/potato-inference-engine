@@ -128,6 +128,27 @@ public:
                        float* y, int32_t dim, int32_t inter, float limit,
                        int32_t n_experts, std::string* error = nullptr);
 
+    /// 一个专家 × 一批 token（S2：并集调度用）。
+    ///
+    /// 与 forward_batch 相反：那个是「n 个专家 × 1 个 token」，这里是
+    /// 「1 个专家 × n 个 token」。**权重只 acquire 一次** —— 原来每个 token
+    /// 各 acquire 一次，miss 时就是 n 份 PCIe 流量；并集方案下每个专家只搬
+    /// 一次，仿真 n=128 时流量降到 42%。
+    ///
+    /// 全 device 指针：整批只在两头各传一次，每个专家零 H2D/D2H。
+    ///   d_x_all   [n_tok][x_stride]   device
+    ///   tok/wts   [n_tok]             host
+    ///   d_out_all [n_tok][out_stride] device，**累加**（MoE 对专家求和）
+    ///
+    /// 常驻池放不下时返回 false，调用方回退逐 token 路径。
+    bool forward_multi_x(const QuantWeight& gate, const QuantWeight& up,
+                         const QuantWeight& down, int32_t expert,
+                         const float* d_x_all, int32_t x_stride,
+                         const int32_t* tok, const float* wts, int32_t n_tok,
+                         float* d_out_all, int32_t out_stride, int32_t dim,
+                         int32_t inter, float limit, int32_t n_experts,
+                         std::string* error = nullptr);
+
     /// 设置专家常驻池（可空）。
     ///
     /// 非空时：专家张量先尝试常驻，命中则跳过 H2D。

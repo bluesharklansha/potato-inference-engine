@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash 架构真相（基于官方参考实现）
 
 来源：`deepseek-ai/DeepSeek-V4.1-Flash` 仓库的 `inference/model.py`（61 KB）
-与 `inference/config.json`。已下载到 `<models>\docs\reference\`。
+与 `inference/config.json`。已下载到 `E:\dsv41\docs\reference\`。
 
 **这份文档纠正了之前从 config.json 字段名反推的所有猜测。**
 

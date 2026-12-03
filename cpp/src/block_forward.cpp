@@ -170,7 +170,7 @@ void BlockWorkspace::reserve(const BlockParams& p, int64_t max_positions) {
     index_ws.reserve(cp, mp);
 }
 
-bool block_forward_token(const BlockWeights& w, const BlockParams& p,
+bool block_forward_pre_moe(const BlockWeights& w, const BlockParams& p,
                          float* stream, const float* pre_mix,
                          float* pre_mix_out, int64_t pos, LayerKvCache* cache,
                          BlockWorkspace* ws, std::string* error) {
@@ -346,53 +346,26 @@ bool block_forward_token(const BlockWeights& w, const BlockParams& p,
              p.norm_eps);
       block_profile().norm_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _t).count(); }
 
-    // x = ffn(x)
-    {
-        bool moe_ok = false;
-        auto _t = std::chrono::steady_clock::now();
-        moe_ok = moe_forward_token(w.ffn, p.ffn, ws->norm_out.data(),
-                                   &ws->ffn_ws, ws->sub_out.data(), error);
-        block_profile().moe_ms +=
-            std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - _t).count();
-        if (!moe_ok) return false;
+    // ---- pre_moe 到 ffn_norm 为止；MoE 留给批量路径 ----
+    return true;
+}
 
-        // A/B：DSV41_ZERO_FFN=1 时把 FFN 输出置零。
+bool block_forward_post_moe(const BlockWeights& w, const BlockParams& p,
+                         float* stream, const float* pre_mix,
+                         float* pre_mix_out, int64_t pos, LayerKvCache* cache,
+                         BlockWorkspace* ws, std::string* error) {
+    const int32_t hc = p.hc_mult;
+    const int32_t dim = p.dim;
+    (void)hc;
+    // A/B：DSV41_ZERO_FFN=1 时把 FFN 输出置零。
+    // 与 attention_forward.cpp 的 DSV41_ZERO_ATTN 配对使用，用来隔离
+    // 「质量问题出在 attention 还是 FFN」。
+    if (std::getenv("DSV41_ZERO_FFN") != nullptr) {
+        for (int32_t i = 0; i < dim; ++i) {
+            ws->sub_out[static_cast<size_t>(i)] = 0.0f;
+        }
+    }
         //
-        // 与 attention_forward.cpp 的 DSV41_ZERO_ATTN 配对使用，
-        // 可以隔离出「质量问题出在 attention 还是 FFN」：
-        //   都不零      -> 基线
-        //   只零 attention -> attention 有问题的话会变好
-        //   只零 FFN       -> FFN 有问题的话会变好
-        //   都零           -> 两者都有问题
-        //   都零还崩       -> 问题在更外层（embedding / mHC / head）
-        if (std::getenv("DSV41_ZERO_FFN") != nullptr) {
-            for (int32_t i = 0; i < dim; ++i) ws->sub_out[static_cast<size_t>(i)] = 0.0f;
-        }
-    }
-
-    if (std::getenv("DSV41_MHC_DIAG") != nullptr) {
-        static int cnt = 0;
-        if (cnt < 4) {
-            std::fprintf(stderr, "[MHC] call #%d\n", cnt);
-            std::fprintf(stderr, "  ffn post=[");
-            for (int32_t j = 0; j < hc; ++j) {
-                std::fprintf(stderr, "%+.4f ", ws->ffn_coeffs.post[static_cast<size_t>(j)]);
-            }
-            std::fprintf(stderr, "]\n  ffn comb=");
-            for (int32_t j = 0; j < hc; ++j) {
-                std::fprintf(stderr, " [");
-                for (int32_t k = 0; k < hc; ++k) {
-                    std::fprintf(stderr, "%+.3f ",
-                                 ws->ffn_coeffs.comb[static_cast<size_t>(j * hc + k)]);
-                }
-                std::fprintf(stderr, "]");
-            }
-            std::fprintf(stderr, "\n");
-            ++cnt;
-        }
-    }
-
     // ---- [FFN-DELTA] 确认 FFN 输出是否真的进入残差流 ----
     if (std::getenv("DSV41_FFN_DELTA") != nullptr) {
         static int fd_cnt = 0;
@@ -436,5 +409,28 @@ bool block_forward_token(const BlockWeights& w, const BlockParams& p,
                 static_cast<size_t>(hc) * sizeof(float));
     return true;
 }
+
+bool block_forward_token(const BlockWeights& w, const BlockParams& p,
+                         float* stream, const float* pre_mix,
+                         float* pre_mix_out, int64_t pos, LayerKvCache* cache,
+                         BlockWorkspace* ws, std::string* error) {
+    if (!block_forward_pre_moe(w, p, stream, pre_mix, pre_mix_out,
+                                pos, cache, ws, error)) {
+        return false;
+    }
+    {
+        auto _t = std::chrono::steady_clock::now();
+        const bool moe_ok = moe_forward_token(
+            w.ffn, p.ffn, ws->norm_out.data(), &ws->ffn_ws,
+            ws->sub_out.data(), error);
+        block_profile().moe_ms +=
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - _t).count();
+        if (!moe_ok) return false;
+    }
+    return block_forward_post_moe(w, p, stream, pre_mix, pre_mix_out,
+                                  pos, cache, ws, error);
+}
+
 
 }  // namespace dsv41

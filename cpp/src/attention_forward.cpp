@@ -371,18 +371,28 @@ bool attn_forward_token(const AttnWeights& w, const AttnParams& p,
 
     // ---- 1. qr = q_norm(wq_a(x)) ----
     const auto _t_qr = attn_ts();
-    if (!matvec_quant(w.wq_a, x, ws->qr.data(), &ws->row_buf)) {
-        if (error) *error = "wq_a matvec 失败";
-        return false;
+    if (p.pre_qr != nullptr) {
+        // 批量 prefill：调用方已用 x-batched 内核算好并做过 q_norm
+        std::memcpy(ws->qr.data(), p.pre_qr,
+                    static_cast<size_t>(p.q_lora_rank) * sizeof(float));
+    } else {
+        if (!matvec_quant(w.wq_a, x, ws->qr.data(), &ws->row_buf)) {
+            if (error) *error = "wq_a matvec 失败";
+            return false;
+        }
+        // 原地：rms_norm 先算 ss 再写 out，x/out 同址安全
+        rms_norm(ws->qr.data(), w.q_norm.data(), ws->qr.data(), p.q_lora_rank,
+                 p.norm_eps);
     }
-    // 原地：rms_norm 先算 ss 再写 out，x/out 同址安全
-    rms_norm(ws->qr.data(), w.q_norm.data(), ws->qr.data(), p.q_lora_rank,
-             p.norm_eps);
     attn_add(&block_profile().attn_qr_ms, _t_qr);
 
     // ---- 2. q = wq_b(qr)，然后 view 成 (n_heads, head_dim) ----
     const auto _t_q = attn_ts();
-    if (!matvec_quant(w.wq_b, ws->qr.data(), ws->q.data(), &ws->row_buf)) {
+    if (p.pre_q != nullptr) {
+        std::memcpy(ws->q.data(), p.pre_q,
+                    static_cast<size_t>(p.n_heads) * p.head_dim * sizeof(float));
+    } else if (!matvec_quant(w.wq_b, ws->qr.data(), ws->q.data(),
+                             &ws->row_buf)) {
         if (error) *error = "wq_b matvec 失败";
         return false;
     }
@@ -425,13 +435,19 @@ bool attn_forward_token(const AttnWeights& w, const AttnParams& p,
 
     // ---- 4. kv = kv_norm(wkv(x))，单头 ----
     const auto _t_kv = attn_ts();
-    if (!matvec_quant(w.wkv, x, ws->kv.data(), &ws->row_buf)) {
-        if (error) *error = "wkv matvec 失败";
-        return false;
-    }
-    // 原地做 norm（rms_norm 先算 ss 再写 out，同址安全）
-    rms_norm(ws->kv.data(), w.kv_norm.data(), ws->kv.data(), p.head_dim,
-             p.norm_eps);    // dump 用：RoPE 之前的原始 kv
+    if (p.pre_kv != nullptr) {
+        // 批量 prefill：调用方已算好并做过 kv_norm
+        std::memcpy(ws->kv.data(), p.pre_kv,
+                    static_cast<size_t>(p.head_dim) * sizeof(float));
+    } else {
+        if (!matvec_quant(w.wkv, x, ws->kv.data(), &ws->row_buf)) {
+            if (error) *error = "wkv matvec 失败";
+            return false;
+        }
+        // 原地做 norm（rms_norm 先算 ss 再写 out，同址安全）
+        rms_norm(ws->kv.data(), w.kv_norm.data(), ws->kv.data(), p.head_dim,
+                 p.norm_eps);
+    }    // dump 用：RoPE 之前的原始 kv
     if (!ws->kv_full.empty()) {
         std::memcpy(ws->kv_full.data(), ws->kv.data(),
                     static_cast<size_t>(p.head_dim) * sizeof(float));

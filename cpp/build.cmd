@@ -7,7 +7,7 @@ REM 所以先把源码复制到本地临时目录再编译。
 REM ===========================================================================
 setlocal
 
-set SRC=%~dp0
+set SRC=F:\DSH工作区\推理引擎\cpp
 set TMPB=%LOCALAPPDATA%\Temp\dsv41build
 set VCVARS=D:\VS\BuildTools\VC\Auxiliary\Build\vcvars64.bat
 

@@ -1,7 +1,7 @@
 // iq3xxs_tables.hpp -- IQ3_XXS 的两张查表
 //
 // 自动从 llama.cpp 的 ggml-common.h 提取，内容与 ggml 官方逐字节一致。
-// 源文件：llama.cpp（ggml/src/ggml-common.h）
+// 源文件：E:\Strata\third_party\llama.cpp\ggml\src\ggml-common.h
 //
 // iq3xxs_grid[256]（uint32）
 //   每项 4 字节，按小端解释是 4 个 8-bit 网格值，

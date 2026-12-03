@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 // engram_forward.cpp
 // ============================================================================
 #include "engram_forward.hpp"
@@ -187,6 +187,17 @@ bool engram_inject_token(const EngramWeights& w, const EngramParams& p,
     }
     if (!stream || !tokens || !ws) return false;
 
+    // 分段进度点（DSV41_PF_TRACE=1）：engram 在双卡 + S2 并集之后会挂住，
+    // 需要知道停在哪一段。默认零开销。
+    static const bool kTr = std::getenv("DSV41_PF_TRACE") != nullptr;
+    auto tr = [&](const char* s) {
+        if (!kTr) return;
+        std::fprintf(stderr, "[PF] engram L%d pos=%lld %s\n", w.layer_id,
+                     static_cast<long long>(pos), s);
+        std::fflush(stderr);
+    };
+    tr("0 enter");
+
     // 注意：这里**不能**调 ws->reserve(p)。
     //
     // reserve() 会对 5 个 vector 做 assign（约 20 万个 float 的 memset），
@@ -233,6 +244,7 @@ bool engram_inject_token(const EngramWeights& w, const EngramParams& p,
     // 调用方传进来的 tokens 已经是映射后的。
     hasher.hash_at(tokens, static_cast<int32_t>(pos), w.layer_id,
                    ws->hash_ids.data());
+    tr("1 hash 完成");
 
     // ---- 2. 逐行查表 + 反量化 ----
     for (int32_t i = 0; i < nh; ++i) {
@@ -251,12 +263,14 @@ bool engram_inject_token(const EngramWeights& w, const EngramParams& p,
     // ---- 3. 展平后过 wkv ----
     std::memcpy(ws->flat_embed.data(), ws->embed_buf.data(),
                 static_cast<size_t>(nh) * hd * sizeof(float));
+    tr("2 查表完成，wkv begin");
 
     if (!matvec_quant(w.wkv, ws->flat_embed.data(), ws->kv.data(),
                       &ws->row_buf)) {
         if (error) *error = "engram wkv 失败";
         return false;
     }
+    tr("3 wkv end");
 
     // ---- 4. 拆 key / value ----
     const int32_t hc = p.hc_mult;
@@ -347,6 +361,7 @@ bool engram_inject_token(const EngramWeights& w, const EngramParams& p,
             }
         }
     }
+    tr("4 门控注入完成");
 
     return true;
 }

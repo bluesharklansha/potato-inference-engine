@@ -609,6 +609,188 @@ bool ExpertStream::forward_cpu(const QuantWeight& gate, const QuantWeight& up,
 //     c) 每专家一次 D2H 做加权累加
 //   这里把 b、c 全搬到 GPU，a 减到每层一次。
 // ============================================================================
+
+// ---------------------------------------------------------------------------
+// S2：一个专家 × 一批 token
+//
+// 并集调度对每个专家调用一次（而不是每个 token 一次）。权重只 acquire 一次。
+// ---------------------------------------------------------------------------
+bool ExpertStream::forward_multi_x(const QuantWeight& gate,
+                                   const QuantWeight& up,
+                                   const QuantWeight& down, int32_t expert,
+                                   const float* d_x_all, int32_t x_stride,
+                                   const int32_t* tok, const float* wts,
+                                   int32_t n_tok, float* d_out_all,
+                                   int32_t out_stride, int32_t dim,
+                                   int32_t inter, float limit,
+                                   int32_t n_experts, std::string* error) {
+    if (n_tok <= 0) return true;
+    if (d_x_all == nullptr || d_out_all == nullptr || tok == nullptr ||
+        wts == nullptr) {
+        if (error) *error = "forward_multi_x: 空指针";
+        return false;
+    }
+    if (expert < 0 || expert >= n_experts) {
+        if (error) *error = "forward_multi_x: 专家下标越界";
+        return false;
+    }
+    if (mover_ == nullptr) {
+        if (error) *error = "forward_multi_x: 未就绪";
+        return false;
+    }
+    // 一开始就把设备切到本流所在的卡。
+    //
+    // 之前没设：下面的 cudaMalloc 会落在「当前设备」上，而池/流可能在另一张卡，
+    // 于是缓冲在 A 卡、被 B 卡的流使用 -> 非法内存访问。
+    // 症状很间接：表面报 ResidentPool: H2D 失败，之后整个上下文被污染。
+    if (cudaSetDevice(device_) != cudaSuccess) {
+        if (error) *error = "forward_multi_x: cudaSetDevice 失败";
+        return false;
+    }
+    // 设备一致性：ensure_resident 会 cudaSetDevice(池的设备)，然后在这个 device
+    // 上用它自己挑的流；而下面的计算用的是本流的 matvec_stream()（绑定 device_）。
+    // 两者不一致 -> H2D 报错。这里先查清楚。
+    if (resident_ != nullptr && resident_->device() != device_) {
+        if (error) {
+            *error = std::string("forward_multi_x: 池设备(") +
+                     std::to_string(resident_->device()) + ") != 流设备(" +
+                     std::to_string(device_) + ")";
+        }
+        return false;
+    }
+
+    const int64_t rpe_g = gate.n_out / n_experts;
+    const int64_t rpe_u = up.n_out / n_experts;
+    const int64_t rpe_d = down.n_out / n_experts;
+    const int64_t gb = rpe_g * gate.row_bytes();
+    const int64_t ub = rpe_u * up.row_bytes();
+    const int64_t db = rpe_d * down.row_bytes();
+    if (gb <= 0 || ub <= 0 || db <= 0) {
+        if (error) *error = "forward_multi_x: 权重尺寸为 0";
+        return false;
+    }
+    const uint8_t* src[3] = {
+        gate.data + static_cast<int64_t>(expert) * gb,
+        up.data + static_cast<int64_t>(expert) * ub,
+        down.data + static_cast<int64_t>(expert) * db};
+    const int64_t bytes[3] = {gb, ub, db};
+
+    // ---- 权重只装一次（这是 S2 的全部收益）----
+    cudaStream_t st = matvec_stream();
+    const void* wp[3] = {nullptr, nullptr, nullptr};
+    for (int32_t tag = 0; tag < 3; ++tag) {
+        const void* ptr = nullptr;
+        if (resident_ != nullptr && layer_ >= 0) {
+            ++stats_.resident_lookups;
+            if (const void* p = resident_->peek(layer_, expert, tag)) {
+                ptr = p;
+                ++stats_.resident_hits;
+            } else {
+                std::string rerr;
+                // 显式传本流的 matvec_stream()。
+                // 传 nullptr 会回落到池的 load_stream_，那可能是池初始化时设的、
+                // 后来已被销毁的流 —— 实测报 "ResidentPool: H2D 失败"。
+                ptr = resident_->ensure_resident(
+                    layer_, expert, tag, src[tag], bytes[tag], &rerr,
+                    static_cast<void*>(matvec_stream()));
+                if (ptr == nullptr && error != nullptr) {
+                    *error = "forward_multi_x: ensure_resident 失败: " +
+                             (rerr.empty() ? "(无错误信息)" : rerr);
+                    return false;
+                }
+            }
+        }
+        if (ptr == nullptr) {
+            // 池放不下：三块共用 d_w_ 会互相覆盖，这里不做临时缓冲兜底，
+            // 直接让调用方回退逐 token 路径。
+            if (error) {
+                *error = std::string("forward_multi_x: 权重未常驻 [resident=") +
+                         (resident_ ? "ok" : "null") + " layer=" +
+                         std::to_string(layer_) + " tag=" +
+                         std::to_string(tag) + " expert=" +
+                         std::to_string(expert) + " bytes=" +
+                         std::to_string(bytes[tag]) + "]";
+            }
+            return false;
+        }
+        wp[tag] = ptr;
+    }
+
+    // ---- 工作缓冲：本路径自己保证分配 ----
+    //
+    // forward() 只在它的 GPU 路径里分配 d_act_，走 CPU 回退时 d_act_ 仍是 null，
+    // 于是这里 swiglu 拿到空指针（实测 invalid argument / d_act=null）。
+    auto ensure_buf = [](void** pp, int64_t bytes) -> bool {
+        if (*pp != nullptr) return true;
+        if (cudaMalloc(pp, static_cast<size_t>(bytes)) != cudaSuccess) {
+            *pp = nullptr;
+            return false;
+        }
+        return true;
+    };
+    const int64_t wide = static_cast<int64_t>(dim > inter ? dim : inter);
+    if (!ensure_buf(&d_g_, wide * 4) || !ensure_buf(&d_y_, wide * 4) ||
+        !ensure_buf(&d_act_, static_cast<int64_t>(inter) * 4) ||
+        !ensure_buf(&d_out_, static_cast<int64_t>(dim) * 4)) {
+        if (error) *error = "forward_multi_x: 工作缓冲分配失败";
+        return false;
+    }
+
+    // ---- 逐 token 算（权重已在显存）----
+    for (int32_t i = 0; i < n_tok; ++i) {
+        const int32_t ti = tok[i];
+        // 只查负数：n_tok 是**本任务用到的 token 数**，不是批大小；
+        // tok[] 里存的是批内下标，可以 >= n_tok（例如某专家只被 1 个
+        // token 用到，但那个 token 在批里是第 5 个）。
+        // 批大小由调用方保证（它自己的 d_x_all/d_out_all 就按那个尺寸分配）。
+        if (ti < 0) {
+            if (error) *error = "forward_multi_x: token 下标为负";
+            return false;
+        }
+        const float* dx = d_x_all + static_cast<int64_t>(ti) * x_stride;
+        if (!es_gemv_dispatch(gate.type_id, wp[0], dx,
+                              static_cast<float*>(d_g_), rpe_g, dim, st)) {
+            if (error) *error = "forward_multi_x: gemv gate 失败";
+            return false;
+        }
+        if (!es_gemv_dispatch(up.type_id, wp[1], dx,
+                              static_cast<float*>(d_y_), rpe_u, dim, st)) {
+            if (error) *error = "forward_multi_x: gemv up 失败";
+            return false;
+        }
+        {
+            const cudaError_t se = cuda::swiglu_f32(
+                static_cast<const float*>(d_g_), static_cast<const float*>(d_y_),
+                static_cast<float*>(d_act_), inter, limit, st);
+            if (se != cudaSuccess) {
+                if (error) {
+                    *error = std::string("forward_multi_x: swiglu 失败: ") +
+                             cudaGetErrorString(se) + " [d_g=" +
+                             (d_g_ ? "ok" : "null") + " d_y=" +
+                             (d_y_ ? "ok" : "null") + " d_act=" +
+                             (d_act_ ? "ok" : "null") + " inter=" +
+                             std::to_string(inter) + "]";
+                }
+                return false;
+            }
+        }
+        if (!es_gemv_dispatch(down.type_id, wp[2],
+                              static_cast<const float*>(d_act_),
+                              static_cast<float*>(d_out_), rpe_d, inter, st)) {
+            if (error) *error = "forward_multi_x: gemv down 失败";
+            return false;
+        }
+        if (cuda::axpy_acc_f32(d_out_all + static_cast<int64_t>(ti) * out_stride,
+                               static_cast<const float*>(d_out_), wts[i], dim,
+                               st) != cudaSuccess) {
+            if (error) *error = "forward_multi_x: axpy 失败";
+            return false;
+        }
+    }
+    stats_.bytes_moved += (gb + ub + db);
+    return true;
+}
+
 bool ExpertStream::forward_batch(const QuantWeight& gate,
                                  const QuantWeight& up,
                                  const QuantWeight& down,
@@ -768,7 +950,15 @@ bool ExpertStream::forward_batch(const QuantWeight& gate,
     //
     // 要真正让池的 miss 和计算重叠，必须**按调用点**指定流，而不是改池的
     // 全局状态。默认开启；DSV41_NO_POOL_PIPE=1 可关。
-    if (resident_ != nullptr && layer_ >= 0 && n > 1 &&
+    // n 的下限可配：DSV41_POOL_PIPE_N1=1 时 n==1 也走这条流水线。
+    // 动机：n==1 + 串行路径实测 0.918 s，n==2 + 本流水线 1.14 s，
+    // 而 n==2 强制串行 1.51 s —— 说明本流水线是有用的，是 n=2 的代价更大。
+    // 所以试「认领粒度仍是 1（负载均衡不变）+ 拷贝走独立流」。
+    static const int32_t kPipeMinN = [] {
+        const char* v = std::getenv("DSV41_POOL_PIPE_N1");
+        return (v != nullptr && v[0] != '0' && v[0] != '\0') ? 1 : 2;
+    }();
+    if (resident_ != nullptr && layer_ >= 0 && n >= kPipeMinN &&
         std::getenv("DSV41_NO_POOL_PIPE") == nullptr &&
         ([&](){ static int _d=0; if(_d<2){ std::fprintf(stderr,
              "[ESPATH] layer=%d 走【池预取流水线】n=%d\n", layer_, n); ++_d; } return true; })() &&

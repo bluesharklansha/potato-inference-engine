@@ -170,4 +170,19 @@ bool block_forward_token(const BlockWeights& w, const BlockParams& p,
                          float* pre_mix_out, int64_t pos, LayerKvCache* cache,
                          BlockWorkspace* ws, std::string* error = nullptr);
 
+/// 一段 block 前向的前半：到 ffn_norm 为止，MoE 留给批量路径。
+/// 结束后 ws->norm_out 就是 MoE 的输入。
+bool block_forward_pre_moe(const BlockWeights& w, const BlockParams& p,
+                           float* stream, const float* pre_mix,
+                           float* pre_mix_out, int64_t pos,
+                           LayerKvCache* cache, BlockWorkspace* ws,
+                           std::string* error = nullptr);
+
+/// 一段 block 前向的后半：消费 ws->sub_out（MoE 输出），完成 hc_post 与输出。
+bool block_forward_post_moe(const BlockWeights& w, const BlockParams& p,
+                            float* stream, const float* pre_mix,
+                            float* pre_mix_out, int64_t pos,
+                            LayerKvCache* cache, BlockWorkspace* ws,
+                            std::string* error = nullptr);
+
 }  // namespace dsv41

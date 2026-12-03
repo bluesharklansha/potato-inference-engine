@@ -193,6 +193,18 @@ public:
     bool forward_token(int32_t token_id, int64_t pos, float* logits,
                        std::string* error = nullptr);
 
+    /// 批量 prefill：一次吃 n 个 token，返回最后一个 token 的 logits。
+    ///
+    /// 与逐 token 调 forward_token 的区别只在 MoE 那一段：n 个 token 的路由
+    /// 归并成「专家并集」，每个专家的权重只搬一次（原来每 token 搬一次）。
+    /// 数值上只有累加分组不同（相对误差 1e-7 量级，远小于量化误差）。
+    ///
+    /// 验收方式：比 **logits**，不要比生成的 token 序列 —— 后者在 temp=0 下
+    /// 每次运行都不一样（既有问题，与本函数无关）。
+    bool forward_prefill_batch(const int32_t* tokens, int32_t n, int64_t pos0,
+                               float* logits_last,
+                               std::string* error = nullptr);
+
     /// 完整生成：从 prompt 出 token。
     ///
     /// prompt:     输入的 token id 序列

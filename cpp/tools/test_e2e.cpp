@@ -145,7 +145,21 @@ int main(int argc, char** argv) {
         p.warm_up_ram = (std::atoi(wu) != 0);
         p.warm_up_verbose = true;
     }
+    // Engram 表缓存预算。
+    //
+    // 默认 1 GiB（约 745 万行 LRU）。这个默认值经过实测：
+    //   1 GiB 表 + 权重预热 199 GiB  -> 0.63 s/token
+    //   100 GiB 表（97.1% 常驻）+ 不预热权重 -> 3.0 s/token  ← 更慢
+    // 原因：engram 每 token 只花约 23 ms，而专家权重（138.8 GiB）是真正的
+    // 热点。把 RAM 让给表会把权重挤出内存，每层重新读盘。
+    // 所以默认保持小预算，想实验用 DSV41_ENGRAM_CACHE_GIB=N 覆盖。
     p.engram_cache_bytes = 1LL << 30;
+    if (const char* eg = std::getenv("DSV41_ENGRAM_CACHE_GIB")) {
+        const double g = std::atof(eg);
+        if (g > 0.0) {
+            p.engram_cache_bytes = static_cast<int64_t>(g * 1073741824.0);
+        }
+    }
     std::printf("GPU 设备: %zu 个\n", p.gpu_devices.size());
 
     // 必须显式设置 Block 参数：
@@ -354,6 +368,57 @@ int main(int argc, char** argv) {
                         secs / static_cast<double>(cnt),
                         static_cast<double>(cnt) / secs);
             return 0;
+        }
+    }
+
+    // ---- 批量 prefill 验证钩子 ----
+    //
+    // 两个独立进程各跑一遍，比较「最后一个 token 的 logits」：
+    //   顺序：DSV41_VERIFY_SEQ=1 DSV41_VERIFY_PREFILL_BATCH=n
+    //   批量：                  DSV41_VERIFY_PREFILL_BATCH=n
+    // 只比 logits —— 生成的 token 序列在 temp=0 下每次运行都不同（既有问题）。
+    if (const char* pbn = std::getenv("DSV41_VERIFY_PREFILL_BATCH")) {
+        const int32_t nb = std::atoi(pbn);
+        if (nb > 0) {
+            const int32_t nv = static_cast<int32_t>(logits.size());
+            std::vector<int32_t> ids(static_cast<size_t>(nb) + 1);
+            for (int32_t i = 0; i <= nb; ++i) ids[static_cast<size_t>(i)] = 100 + i;
+            std::vector<float> lg(static_cast<size_t>(nv), 0.0f);
+            std::string e3;
+            const bool seq = (std::getenv("DSV41_VERIFY_SEQ") != nullptr);
+            bool ok3 = true;
+            if (seq) {
+                for (int32_t i = 0; i <= nb && ok3; ++i) {
+                    ok3 = model.forward_token(ids[static_cast<size_t>(i)], i,
+                                              lg.data(), &e3);
+                }
+            } else {
+                ok3 = model.forward_token(ids[0], 0, lg.data(), &e3);
+                if (ok3) {
+                    ok3 = model.forward_prefill_batch(
+                        ids.data() + 1, nb, 1, lg.data(), &e3);
+                }
+            }
+            std::printf("[PREFILL-BATCH] mode=%s nb=%d ", seq ? "seq" : "batch", nb);
+            if (!ok3) {
+                std::printf("FAILED %s\n", e3.c_str());
+                return 1;
+            }
+            double l2 = 0.0, mx = -1e30;
+            int32_t ami = -1;
+            for (int32_t v = 0; v < nv; ++v) {
+                const double x = static_cast<double>(lg[static_cast<size_t>(v)]);
+                l2 += x * x;
+                if (x > mx) { mx = x; ami = v; }
+            }
+            std::printf("l2=%.10e argmax=%d max=%.6f\n", std::sqrt(l2), ami, mx);
+            // 前 8 个 logits 原值，供逐位比对
+            std::printf("[PREFILL-BATCH] head8=");
+            for (int32_t v = 0; v < 8; ++v) {
+                std::printf("%.9e ", static_cast<double>(lg[static_cast<size_t>(v)]));
+            }
+            std::printf("\n");
+            return (g_fail == 0) ? 0 : 1;
         }
     }
 

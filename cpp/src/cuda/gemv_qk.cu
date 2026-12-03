@@ -357,9 +357,47 @@ cudaError_t gemv_q5k(const BlockQ5K* weights, const float* x, float* y,
     // get_scale_min_k4（12 字节 scales 里要拼出 8 组 d/m），所以 4 warp 分摊
     // 不再有收益，2 warp/行最稳。
     if (nblk <= 8) {
-        const int32_t blocks = (n_rows + 1) / 2;
-        gemv_q5k_tile<2, 2><<<blocks, 64, 0, stream>>>(weights, x, y, n_rows,
-                                                      n_cols);
+        // 小 nblk（例如 wo_a 的 n_cols=1024 -> nblk=4）这里实测只有 10.6 GB/s，
+        // 而 wo_b（nblk=32）用同族 kernel 能到 111 GB/s。差 10 倍。
+        // <2,2> 下每个 warp 只摊到 2 个块，并行度不够，所以做成可配来试。
+        // 模板是 <WPR, R>（WPR 在前）。DSV41_Q5K_SMALL=w2r2(默认)/w4r1/w4r2/w8r1/w8r2
+        static const int32_t kCfg = [] {
+            const char* v = std::getenv("DSV41_Q5K_SMALL");
+            if (v == nullptr) return 0;
+            if (v[0] == 'w' && v[2] == 'r') {
+                const int32_t w = v[1] - '0';
+                const int32_t r = v[3] - '0';
+                if (w == 4 && r == 1) return 1;
+                if (w == 4 && r == 2) return 2;
+                if (w == 8 && r == 1) return 3;
+                if (w == 8 && r == 2) return 4;
+            }
+            return 0;
+        }();
+        switch (kCfg) {
+            case 1:
+                gemv_q5k_tile<4, 1><<<n_rows, 128, 0, stream>>>(
+                    weights, x, y, n_rows, n_cols);
+                break;
+            case 2:
+                gemv_q5k_tile<4, 2><<<(n_rows + 1) / 2, 128, 0, stream>>>(
+                    weights, x, y, n_rows, n_cols);
+                break;
+            case 3:
+                gemv_q5k_tile<8, 1><<<n_rows, 256, 0, stream>>>(
+                    weights, x, y, n_rows, n_cols);
+                break;
+            case 4:
+                gemv_q5k_tile<8, 2><<<(n_rows + 1) / 2, 256, 0, stream>>>(
+                    weights, x, y, n_rows, n_cols);
+                break;
+            default: {
+                const int32_t blocks = (n_rows + 1) / 2;
+                gemv_q5k_tile<2, 2><<<blocks, 64, 0, stream>>>(
+                    weights, x, y, n_rows, n_cols);
+                break;
+            }
+        }
     } else {
         gemv_q5k_tile<2, 1><<<n_rows, 64, 0, stream>>>(weights, x, y, n_rows,
                                                       n_cols);

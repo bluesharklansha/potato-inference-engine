@@ -13,8 +13,8 @@
 
 ```powershell
 $tmp = "$env:LOCALAPPDATA\Temp\dsv41build\build"
-$e = '<models>\download'
-$f = '<download>'
+$e = 'E:\Bge\下载'
+$f = 'F:\下载\aria2'
 
 & "$tmp\dsv41_load_test.exe" `
   "$e\DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00001-of-00005.gguf" `

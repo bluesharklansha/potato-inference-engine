@@ -1,7 +1,8 @@
-﻿// ============================================================================
+// ============================================================================
 // moe_forward.cpp
 // ============================================================================
 #include "cpu_stream.hpp"
+#include "moe_union.hpp"
 #include "moe_forward.hpp"
 #include "cpu_lane_pool.hpp"
 
@@ -410,7 +411,7 @@ bool expert_forward(const ExpertWeights& e, const MoeParams& p,
     //
     // 逐段调用 matvec_quant 会做 3 轮「H2D + GEMV + D2H + 流同步」，
     // 共享专家每层都走这条路，40 层累积明显。
-    if (e.gate.gpu && e.up.gpu && e.down.gpu) {
+    if (e.gate.gpu && e.up.gpu && e.down.gpu && !ws->force_cpu) {
         if (gpu_swiglu_ffn(*e.gate.gpu, *e.up.gpu, *e.down.gpu, x, out, p.dim,
                            p.inter_dim, p.swiglu_limit, error)) {
             ++g_expert_forward_gpu;
@@ -852,6 +853,775 @@ struct ExpertHistory {
 inline ExpertHistory& expert_history() {
     static ExpertHistory h{};
     return h;
+}
+
+
+// ---------------------------------------------------------------------------
+// S2：一批 token 的 MoE，按专家并集派任务
+// ---------------------------------------------------------------------------
+bool moe_forward_batch(const MoeWeights& w, const MoeParams& p,
+                       const float* x_all, int32_t x_stride, int32_t n_tok,
+                       MoeWorkspace* ws, float* out_all, int32_t out_stride,
+                       std::string* error, bool include_shared) {
+    if (!w.valid() || x_all == nullptr || ws == nullptr ||
+        out_all == nullptr || n_tok <= 0) {
+        if (error) *error = "moe_forward_batch 参数为空";
+        return false;
+    }
+    if (x_stride < p.dim || out_stride < p.dim) {
+        if (error) *error = "moe_forward_batch 步长小于 dim";
+        return false;
+    }
+    // 可用流：只取 ready 的那些
+    std::vector<ExpertStream*> streams;
+    for (auto* s : ws->expert_streams) {
+        if (s != nullptr && s->ready()) streams.push_back(s);
+    }
+    if (streams.empty()) {
+        if (error) *error = "moe_forward_batch 无可用 ExpertStream";
+        return false;
+    }
+    ws->reserve(p);
+
+    // ---- 1. 逐 token 路由 ----
+    RouteConfig rc;
+    rc.n_used = p.n_used;
+    rc.route_scale = p.route_scale;
+    rc.norm_topk = p.norm_topk;
+    rc.gate_temp = p.gate_temp;
+
+    const int32_t k = p.n_used;
+    std::vector<int32_t> picks(static_cast<size_t>(n_tok) * k, 0);
+    std::vector<float> pickw(static_cast<size_t>(n_tok) * k, 0.0f);
+    for (int32_t tk = 0; tk < n_tok; ++tk) {
+        const float* xt = x_all + static_cast<int64_t>(tk) * x_stride;
+        {
+            auto rt0 = std::chrono::steady_clock::now();
+            const bool ok2 = gate_matvec_route(w.gate_inp, xt,
+                                              ws->gate_logits.data(),
+                                              &ws->row_buf);
+            block_profile().moe_route_ms +=
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - rt0).count();
+            if (!ok2) {
+                if (error) *error = "batch: gate_inp matvec 失败";
+                return false;
+            }
+        }
+        RouteResult r;
+        route_select_fast(ws->gate_logits.data(), p.n_experts, w.bias.data(),
+                          rc, &r);
+        if (static_cast<int32_t>(r.experts.size()) != k) {
+            if (error) *error = "batch: 路由专家数不符";
+            return false;
+        }
+        for (int32_t j = 0; j < k; ++j) {
+            picks[static_cast<size_t>(tk) * k + j] = r.experts[static_cast<size_t>(j)];
+            pickw[static_cast<size_t>(tk) * k + j] = r.weights[static_cast<size_t>(j)];
+        }
+        if (ws->heat != nullptr) {
+            ws->heat->observe(ws->last_layer, r.experts.data(), k);
+            ws->heat->note_layer_touched(ws->last_layer, k);
+        }
+    }
+
+    // ---- 2. 专家并集 ----
+    int32_t dropped = 0;
+    UnionPlan plan = build_union_plan(picks.data(), pickw.data(), n_tok, k,
+                                      p.n_experts, &dropped);
+    if (plan.n_tasks() == 0) {
+        if (error) *error = "batch: 并集为空";
+        return false;
+    }
+
+    // ---- 3. x 上传 / out 清零（设备缓冲，静态复用）----
+    //
+    // 必须先切到「流所在的那张卡」再分配。
+    // 否则 cudaMalloc 落在当前设备、cudaMemsetAsync 却用另一张卡的流 ->
+    // 跨设备 -> illegal memory access，而且是在 forward_multi_x **之前**发生，
+    // 把上下文污染掉（实测症状：先报 zero_f32 illegal access，再报 MoE 的 H2D 失败）。
+    if (cudaSetDevice(streams[0]->device()) != cudaSuccess) {
+        if (error) *error = "moe_forward_batch: cudaSetDevice 失败";
+        return false;
+    }
+    const int32_t dim = p.dim;
+    const size_t need_x = static_cast<size_t>(n_tok) * dim;
+
+    // ---- 设备缓冲：**每张卡一套** ----
+    //
+    // 原来只有一套 static d_x/d_out，在首次调用时的设备上分配。
+    // 一旦把任务分派到另一张卡的流上，那块缓冲就在错误的设备上 ->
+    // 跨设备拷贝/内核 -> 报 "ResidentPool: H2D 失败"。
+    // 这就是之前"按专家选卡"在第 0 层就失败的真因，不是池的问题。
+    struct DevBuf {
+        float* x = nullptr;
+        float* out = nullptr;
+        size_t cap = 0;
+        int32_t dev = -1;
+    };
+    static std::vector<DevBuf> devbufs;
+    if (devbufs.size() < streams.size()) devbufs.resize(streams.size());
+
+    for (size_t si = 0; si < streams.size(); ++si) {
+        const int32_t dev = streams[si]->device();
+        DevBuf& b = devbufs[si];
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            if (error) *error = "batch: cudaSetDevice 失败";
+            return false;
+        }
+        if (b.cap < need_x || b.dev != dev) {
+            if (b.x != nullptr) (void)cudaFree(b.x);
+            if (b.out != nullptr) (void)cudaFree(b.out);
+            b.x = nullptr; b.out = nullptr; b.cap = 0; b.dev = dev;
+            if (cudaMalloc(&b.x, need_x * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&b.out, need_x * sizeof(float)) != cudaSuccess) {
+                if (b.x != nullptr) { (void)cudaFree(b.x); b.x = nullptr; }
+                if (b.out != nullptr) { (void)cudaFree(b.out); b.out = nullptr; }
+                if (error) *error = "batch: 设备缓冲分配失败";
+                return false;
+            }
+            b.cap = need_x;
+        }
+        // 每张用到的卡各上传一份 x（n_tok x dim x 4B，很小），并清零它的 out
+        for (int32_t tk = 0; tk < n_tok; ++tk) {
+            if (cudaMemcpyAsync(b.x + static_cast<int64_t>(tk) * dim,
+                                x_all + static_cast<int64_t>(tk) * x_stride,
+                                static_cast<size_t>(dim) * sizeof(float),
+                                cudaMemcpyHostToDevice,
+                                matvec_stream()) != cudaSuccess) {
+                if (error) *error = "batch: x 上传失败";
+                return false;
+            }
+        }
+        if (cudaMemsetAsync(b.out, 0, need_x * sizeof(float),
+                            matvec_stream()) != cudaSuccess) {
+            if (error) *error = "batch: out 清零失败";
+            return false;
+        }
+    }
+
+    // ---- 4. 逐任务：一个专家 × 它名下的一批 token ----
+    const auto _t_exp0 = std::chrono::steady_clock::now();
+    // S2 快速路径默认关。
+    //
+    // 现状：forward_multi_x 在真实 pipeline 里会触发非法内存访问
+    // （表面报 ResidentPool: H2D 失败，随后整个上下文被污染，连回退路径的
+    //  zero_f32 都报 illegal memory access）。池存在、设备一致性检查通过、
+    // 字节数 2.90 MiB < 槽 4 MiB，根因未定位。
+    //
+    // 所以默认走「逐 token 回退」—— 数值与单 token 路径完全一致，
+    // 只是没有并集收益。查清后再用 DSV41_ENABLE_S2=1 打开。
+    // **默认关**（必须）。
+    //
+    // 打开后实测要么触发 illegal memory access、要么直接卡住（GPU 0%、36°C，
+    // 300 秒不结束），根因未定位。DSV41_ENABLE_S2=1 可开（仅用于调试）。
+    static const bool kEnableS2 = [] {
+        const char* v = std::getenv("DSV41_ENABLE_S2");
+        return v != nullptr && v[0] != '0' && v[0] != 0;
+    }();
+    std::string mxfail;
+    if (!kEnableS2) {
+        mxfail = "S2 默认关闭（DSV41_ENABLE_S2=1 可开）";
+    }
+    // 并集循环的进度点（DSV41_PF_TRACE=1）。
+    // 不开这个的话，卡在 forward_multi_x 里时日志一片空白，
+    // 分不清是第几个任务、哪个专家、几个 token。
+    static const bool kTrace = std::getenv("DSV41_PF_TRACE") != nullptr;
+    static const bool kMicro = std::getenv("DSV41_UNION_MICRO") != nullptr;
+    static const bool kMicroAll = std::getenv("DSV41_UNION_MICRO_ALL") != nullptr;
+    // 精确累加结果，供「下载之后」的比较使用
+    static std::vector<float> g_acc_sum;
+    if (kEnableS2 && kTrace) {
+        std::fprintf(stderr,
+                     "[PF] union 开始 layer=%d tasks=%d n_tok=%d streams=%zu\n",
+                     ws->last_layer, plan.n_tasks(), n_tok, streams.size());
+        std::fflush(stderr);
+    }
+    // ---- CPU lane：把并集里最后几个专家交给 CPU ----
+    //
+    // 依据：decode 每层只有 6 个专家，CPU 抢 1 个就变关键路径（实测不开
+    // CPU 是 1.52 s、开是 1.06 s，但那是 6 个专家时的账）。
+    // prefill 一层并集有几十个专家，两张卡跑不完，CPU 分担一两个不拖慢。
+    // 这是「decode 的 lane 思路搬到 prefill」：任务队列按专家分，谁空谁领。
+    //
+    // 只做**确定性划分**（GPU 拿前面、CPU 拿最后 kCpuExperts 个），
+    // 不用原子队列 —— prefill 的并集顺序在 plan 里已经定了，
+    // 划分确定才能保证同输入同输出。
+    const int32_t kCpuExpertsB = [] {
+        const char* v = std::getenv("DSV41_CPU_EXPERTS");
+        return v != nullptr ? std::atoi(v) : 1;
+    }();
+    const int32_t kCpuThreadsB = [] {
+        const char* v = std::getenv("DSV41_CPU_THREADS");
+        return v != nullptr ? std::atoi(v) : 8;
+    }();
+    int32_t n_cpu_tasks = 0;
+    if (kEnableS2 && kCpuExpertsB > 0 && kCpuThreadsB > 1) {
+        n_cpu_tasks = std::min<int32_t>(kCpuExpertsB, plan.n_tasks() - 1);
+        if (n_cpu_tasks < 0) n_cpu_tasks = 0;
+    }
+    const int32_t n_gpu_tasks = plan.n_tasks() - n_cpu_tasks;
+    if (kTrace && n_cpu_tasks > 0) {
+        std::fprintf(stderr, "[PF] union 分工：GPU %d 个任务，CPU %d 个任务（%d 线程）\n",
+                     n_gpu_tasks, n_cpu_tasks, kCpuThreadsB);
+        std::fflush(stderr);
+    }
+
+    // ---- 按「被多少 token 命中」降序排任务：命中多的优先给 GPU ----
+    //
+    // 理由（用户方案）：专家一旦进了显存，算 N 次不再增加 PCIe 流量；
+    // 而搬运是带宽密集的。所以「搬一次、算 N 次」的收益随命中次数线性放大，
+    // 命中次数最多的任务应该优先占用 GPU lane，把低命中率的丢给 CPU
+    // （CPU 算得慢，但不需要搬权重）。
+    //
+    // prefill 时一个专家常被多个 token 同时命中；将来做多请求批处理时，
+    // 跨请求的命中会让这个差距更大，所以按 n_tokens 排序是通用的。
+    std::vector<int32_t> order(static_cast<size_t>(plan.n_tasks()));
+    for (int32_t i = 0; i < plan.n_tasks(); ++i) order[static_cast<size_t>(i)] = i;
+    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+        return plan.tasks[static_cast<size_t>(a)].n_tokens() >
+               plan.tasks[static_cast<size_t>(b)].n_tokens();
+    });
+    if (kTrace && plan.n_tasks() > 0) {
+        int32_t n_multi = 0, sum_tok = 0;
+        for (int32_t i = 0; i < plan.n_tasks(); ++i) {
+            const int32_t nt = plan.tasks[static_cast<size_t>(i)].n_tokens();
+            sum_tok += nt;
+            if (nt > 1) ++n_multi;
+        }
+        std::fprintf(stderr,
+                     "[PF] union 命中分布：%d 个专家 / %d 次命中，其中 %d 个被多次命中\n",
+                     plan.n_tasks(), sum_tok, n_multi);
+        std::fflush(stderr);
+    }
+
+    for (int32_t ti = 0; kEnableS2 && ti < n_gpu_tasks; ++ti) {
+        const UnionTask& task = plan.tasks[static_cast<size_t>(order[static_cast<size_t>(ti)])];
+        if (kTrace) {
+            std::fprintf(stderr,
+                         "[PF] union task %d/%d expert=%d n_tok=%d ...\n", ti,
+                         plan.n_tasks(), task.expert, task.n_tokens());
+            std::fflush(stderr);
+        }
+        // 固定用 streams[0]。
+        //
+        // 试过按专家 ID 选卡（`expert_streams[expert % n]`，与 decode 一致），
+        // 结果是**更早**就失败：第 0 层就报
+        //   "forward_multi_x: ensure_resident 失败: ResidentPool: H2D 失败"。
+        // 说明 forward_multi_x 这条新路径**没有实现跨卡专家分发** ——
+        // 它要求专家所在池与流的卡一致，否则 H2D 就错。
+        // decode 用的 es->forward 有这套处理，所以 decode 双卡是好的。
+        //
+        // 派卡策略：**优先已经持有该专家的那张卡**。
+        //
+        // 谁有就派给谁，避免同一个专家在两张卡的池里各存一份（那样 PCIe
+        // 流量翻倍，实测比单卡还慢：每层 335 ms vs 250~290 ms）。
+        // 都没命中时按任务序号轮转，把负载摊开。
+        size_t si_buf = 0;
+        bool resident_hit = false;
+        for (size_t si = 0; si < streams.size(); ++si) {
+            if (streams[si] == nullptr) continue;
+            ExpertResidentPool* pool = streams[si]->resident_pool();
+            if (pool == nullptr) continue;
+            if (pool->peek(ws->last_layer, task.expert, 0) != nullptr) {
+                si_buf = si;
+                resident_hit = true;
+                break;
+            }
+        }
+        if (!resident_hit) {
+            si_buf = streams.empty()
+                         ? 0
+                         : (static_cast<size_t>(ti) % streams.size());
+        }
+        ExpertStream* es = streams[si_buf];
+        (void)cudaSetDevice(es->device());
+        es->set_layer(ws->last_layer);
+        if (!es->forward_multi_x(
+                w.gate_exps, w.up_exps, w.down_exps, task.expert,
+                devbufs[si_buf].x, dim, task.tokens.data(),
+                task.weights.data(), task.n_tokens(), devbufs[si_buf].out,
+                dim, p.dim, p.inter_dim, p.swiglu_limit, p.n_experts, error)) {
+            mxfail = (error != nullptr && !error->empty())
+                         ? *error
+                         : std::string("forward_multi_x 失败");
+            break;
+        }
+        if (kTrace && (ti % 50 == 0 || ti + 1 == n_gpu_tasks)) {
+            std::fprintf(stderr, "[PF] union task %d 完成\n", ti);
+            std::fflush(stderr);
+        }
+    }
+
+    // ---- CPU lane 的任务在 out 下载**之后**执行（见步骤 5 后面）----
+    //
+    // 原来放在这里，结果是错的：CPU lane 用 axpy_f32 把结果累加进 out_all
+    // （主机缓冲），而步骤 5 的 cudaMemcpyAsync(out_all, d_out, ...) 是**覆盖**
+    // 而不是累加，把 CPU 算出来的专家整块冲掉了。
+    // 症状：第 0 层并集与逐 token 就差 0.44 —— 正好是一个专家贡献的量级。
+    // （DSV41_MOE_AB=1 实测；微对比显示单专家两边一致到 1e-8，
+    //  所以问题不在池/内核，而在这一步的顺序。）
+
+    // ---- 微对比：一个专家 × 一个 token ----
+    //
+    // ref = decode 路径：slice_expert 从主机权重切片 + expert_forward（已知正确）
+    // got = 并集路径：forward_multi_x，权重从**常驻池**取
+    //
+    // 两者只差一件事：权重来源。所以只要 got != ref，就锁定在常驻池供权
+    // （key 错位 -> 拿到别的专家/别的层的权重，误差随层数放大）；
+    // 若相等，则锁定在 rpe/维度传参。
+    if (kMicro && plan.n_tasks() > 0) {
+        const UnionTask& t0 =
+            plan.tasks[static_cast<size_t>(order[0])];
+        if (t0.n_tokens() > 0) {
+            const int32_t tk0 = t0.tokens[0];
+            const float* xt = x_all + static_cast<int64_t>(tk0) * x_stride;
+            MoeWorkspace tmp;
+            tmp.reserve(p);
+            ExpertWeights ew;
+            std::string e1;
+            std::vector<float> ref(static_cast<size_t>(dim), 0.0f);
+            if (!slice_expert(w, t0.expert, &ew, &e1) ||
+                !expert_forward(ew, p, xt, &tmp, ref.data(), &e1)) {
+                std::fprintf(stderr, "[MICRO] ref 失败: %s\n", e1.c_str());
+                std::fflush(stderr);
+            } else {
+                static float* d_micro = nullptr;
+                (void)cudaSetDevice(streams[0]->device());
+                if (d_micro == nullptr) {
+                    (void)cudaMalloc(&d_micro,
+                                     static_cast<size_t>(dim) * sizeof(float));
+                }
+                if (d_micro != nullptr) {
+                    (void)cudaMemsetAsync(d_micro, 0,
+                                          static_cast<size_t>(dim) * sizeof(float),
+                                          matvec_stream());
+                    int32_t one_tok = tk0;
+                    float one_w = t0.weights[0];
+                    std::string e2;
+                    ExpertStream* es0 = streams[0];
+                    es0->set_layer(ws->last_layer);
+                    if (!es0->forward_multi_x(
+                            w.gate_exps, w.up_exps, w.down_exps, t0.expert,
+                            devbufs[0].x,
+                            dim, &one_tok, &one_w, 1, d_micro, dim, p.dim,
+                            p.inter_dim, p.swiglu_limit, p.n_experts, &e2)) {
+                        std::fprintf(stderr, "[MICRO] got 失败: %s\n", e2.c_str());
+                        std::fflush(stderr);
+                    } else if (cudaStreamSynchronize(matvec_stream()) ==
+                               cudaSuccess) {
+                        std::vector<float> got(static_cast<size_t>(dim), 0.0f);
+                        (void)cudaMemcpy(got.data(), d_micro,
+                                         static_cast<size_t>(dim) * sizeof(float),
+                                         cudaMemcpyDeviceToHost);
+                        double mx = 0.0, sref = 0.0, sgot = 0.0;
+                        int32_t imx = -1;
+                        for (int32_t i = 0; i < dim; ++i) {
+                            const double expect =
+                                static_cast<double>(ref[static_cast<size_t>(i)]) *
+                                static_cast<double>(one_w);
+                            const double d =
+                                std::fabs(static_cast<double>(
+                                              got[static_cast<size_t>(i)]) - expect);
+                            if (d > mx) { mx = d; imx = i; }
+                            sref += expect * expect;
+                            sgot += static_cast<double>(
+                                        got[static_cast<size_t>(i)]) *
+                                    static_cast<double>(
+                                        got[static_cast<size_t>(i)]);
+                        }
+                        std::fprintf(stderr,
+                                     "[MICRO] layer=%d expert=%d tok=%d w=%.6f\n",
+                                     ws->last_layer, t0.expert, tk0, one_w);
+                        std::fprintf(stderr,
+                                     "[MICRO]   ref_l2=%.6f got_l2=%.6f "
+                                     "maxdiff=%.6e @idx=%d\n",
+                                     std::sqrt(sref), std::sqrt(sgot), mx, imx);
+                        std::fflush(stderr);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- 逐任务对拍（DSV41_UNION_MICRO_ALL=1）----
+    //
+    // 对并集里**每一个**任务（一个专家 + 它名下那批 token）单独跑一次
+    // forward_multi_x，和「逐 token 用 expert_forward 加权求和」对比。
+    // 单任务微对比只测了第一个专家，看不出是哪个任务有偏差；
+    // 这里逐层扫，直接指出 expert 号。
+    if (kMicroAll && plan.n_tasks() > 0) {
+        static float* d_one = nullptr;
+        static int32_t d_one_dev = -1;
+        const int32_t dev_task = streams[0]->device();
+        (void)cudaSetDevice(dev_task);
+        // 必须显式在 streams[0] 的设备上分配：cudaMalloc 跟着「当前设备」走，
+        // 而进到这里时当前设备可能还停在另一张卡上（共享专家/并集切过卡），
+        // 那样所有 D2H 都是跨卡 -> 段错误（上一版 rc=139 就是这么崩的）。
+        if (d_one == nullptr || d_one_dev != dev_task) {
+            if (d_one != nullptr) (void)cudaFree(d_one);
+            d_one = nullptr;
+            if (cudaMalloc(&d_one,
+                           static_cast<size_t>(n_tok) * dim * sizeof(float)) ==
+                cudaSuccess) {
+                d_one_dev = dev_task;
+            } else {
+                std::fprintf(stderr, "[TASK] 缓冲分配失败 dev=%d\n", dev_task);
+                std::fflush(stderr);
+            }
+        }
+        MoeWorkspace ref_ws;
+        ref_ws.reserve(p);
+        std::vector<float> ref(static_cast<size_t>(dim), 0.0f);
+        std::vector<float> tmpbuf(static_cast<size_t>(dim), 0.0f);
+        std::vector<float> got(static_cast<size_t>(dim), 0.0f);
+        // 逐 token 的精确累加（主机 float），用全部任务累出来，
+        // 之后和 out_all（并集自己的结果）逐 token 比 —— 这样能把
+        // 「并集累加」和「调用方加共享专家」两件事一刀切开。
+        std::vector<float> acc(static_cast<size_t>(n_tok) * dim, 0.0f);
+        double worst = 0.0;
+        int32_t worst_e = -1;
+        int32_t n_bad = 0;
+        for (int32_t ti = 0; ti < plan.n_tasks() && d_one != nullptr; ++ti) {
+            const UnionTask& task = plan.tasks[static_cast<size_t>(
+                order[static_cast<size_t>(ti)])];
+            std::fill(ref.begin(), ref.end(), 0.0f);
+            ExpertWeights ew;
+            std::string e1;
+            if (!slice_expert(w, task.expert, &ew, &e1)) continue;
+            for (int32_t m = 0; m < task.n_tokens(); ++m) {
+                const int32_t tk = task.tokens[static_cast<size_t>(m)];
+                if (!expert_forward(ew, p,
+                                    x_all + static_cast<int64_t>(tk) * x_stride,
+                                    &ref_ws, tmpbuf.data(), &e1)) {
+                    continue;
+                }
+                const float ww = task.weights[static_cast<size_t>(m)];
+                for (int32_t i = 0; i < dim; ++i) {
+                    acc[static_cast<size_t>(tk) * dim + static_cast<size_t>(i)] +=
+                        ww * tmpbuf[static_cast<size_t>(i)];
+                    if (m == 0) {
+                        ref[static_cast<size_t>(i)] +=
+                            ww * tmpbuf[static_cast<size_t>(i)];
+                    }
+                }
+            }
+            (void)cudaMemsetAsync(d_one, 0,
+                                  static_cast<size_t>(n_tok) * dim * sizeof(float),
+                                  matvec_stream());
+            // 只测本任务的**第一个 token**。
+            //
+            // forward_multi_x 把加权结果写到 d_out + token下标*dim，用的是
+            // 批内下标（可能 >0），所以缓冲必须按 n_tok*dim 分配，取结果也要
+            // 按该下标取行。上一版只分配了 dim 个 float -> 越界写 -> rc=139。
+            int32_t one_tok[1];
+            float one_w[1];
+            const int32_t nt = 1;
+            one_tok[0] = task.tokens[0];
+            one_w[0] = task.weights[0];
+            std::string e2;
+            ExpertStream* es0 = streams[0];
+            es0->set_layer(ws->last_layer);
+            if (!es0->forward_multi_x(
+                    w.gate_exps, w.up_exps, w.down_exps, task.expert,
+                    devbufs[0].x, dim,
+                    one_tok, one_w, nt, d_one, dim, p.dim, p.inter_dim,
+                    p.swiglu_limit, p.n_experts, &e2)) {
+                std::fprintf(stderr, "[TASK] expert=%d 失败: %s\n", task.expert,
+                             e2.c_str());
+                std::fflush(stderr);
+                continue;
+            }
+            if (cudaStreamSynchronize(matvec_stream()) != cudaSuccess) break;
+            (void)cudaMemcpy(
+                got.data(),
+                d_one + static_cast<int64_t>(one_tok[0]) * dim,
+                static_cast<size_t>(dim) * sizeof(float),
+                cudaMemcpyDeviceToHost);
+            double mx = 0.0;
+            for (int32_t i = 0; i < dim; ++i) {
+                const double d = std::fabs(static_cast<double>(got[static_cast<size_t>(i)]) -
+                                           static_cast<double>(ref[static_cast<size_t>(i)]));
+                if (d > mx) mx = d;
+            }
+            if (mx > 1e-4) ++n_bad;
+            if (mx > worst) { worst = mx; worst_e = task.expert; }
+        }
+        // 注意：真正的比较必须放在「D2H 下载 + CPU lane 累加」之后，
+        // 否则读到的 out_all 还是空的（上一版就踩了这个，得到假的 0.4 差）。
+        // 这里先把精确累加存到函数级静态里，留给后面的比较用。
+        g_acc_sum.assign(acc.begin(), acc.end());
+        std::fflush(stderr);
+
+        std::fprintf(stderr,
+                     "[TASK] layer=%2d tasks=%d 最大差 %.3e (expert=%d) 超阈=%d\n",
+                     ws->last_layer, plan.n_tasks(), worst, worst_e, n_bad);
+        std::fflush(stderr);
+    }
+
+    // 并集任务排完之后必须把设备同步干净，再做下载/共享专家。
+    //
+    // 双卡下少这一步会挂死在第一个共享专家（实测："[PF] 共享专家 tok 0 begin"
+    // 之后不返回）；单卡不需要，但也无害。并集循环里每个任务都是异步入队的，
+    // 而 expert_forward 走的是另一套流的调度，两边没对齐就会互相等。
+    if (mxfail.empty()) {
+        if (kTrace) {
+            std::fprintf(stderr, "[PF] union 结束，同步每张用到的卡\n");
+            std::fflush(stderr);
+        }
+        int32_t dev_keep = -1;
+        (void)cudaGetDevice(&dev_keep);
+        cudaError_t es = cudaSuccess;
+        // 只同步当前设备是不够的：并集可能在别的卡上也排了工作，
+        // 那些卡没同步干净时，后续靠隐式切卡的调用会挂住
+        // （实测：第 0 层靠显式切卡能过，第 1 层 attention 的隐式切卡就挂）。
+        for (size_t si = 0; si < streams.size() && es == cudaSuccess; ++si) {
+            if (streams[si] == nullptr) continue;
+            const int32_t d = streams[si]->device();
+            if (d < 0) continue;
+            if (cudaSetDevice(d) != cudaSuccess) continue;
+            es = cudaDeviceSynchronize();
+        }
+        (void)cudaSetDevice(dev_keep);
+        if (es != cudaSuccess) {
+            if (kTrace) {
+                std::fprintf(stderr, "[PF] union 同步失败: %s\n",
+                             cudaGetErrorString(es));
+                std::fflush(stderr);
+            }
+            if (error) {
+                *error = std::string("batch: 并集后同步失败: ") +
+                         cudaGetErrorString(es);
+            }
+            return false;
+        }
+        if (kTrace) {
+            std::fprintf(stderr, "[PF] union 同步完成\n");
+            std::fflush(stderr);
+        }
+    }
+    if (!mxfail.empty()) {
+        // 并集路径走不通：**直接返回 false，不在这里做逐 token 回退**。
+        //
+        // 原来这里会拿同一个 ws 递归调 moe_forward_token。实测那样会卡死：
+        // forward_prefill_batch 里第 0 层 530 秒都结束不了（GPU 6~18%、
+        // 温度 36°C、显存恒定）。这个 ws 是调用方每层新建的共享工作区，
+        // 状态和单 token 主路径用的长期 workspace 不一致，不能混用。
+        //
+        // 现在把回退的责任交给调用方：它手上有每个 token 自己的 ffn_ws，
+        // 那条路已验证可跑通。这里只负责把原因说清楚。
+        static int warned = 0;
+        if (warned < 3) {
+            std::fprintf(stderr, "[S2] 批量 MoE 不可用，交由调用方回退：%s\n",
+                         mxfail.c_str());
+            ++warned;
+        }
+        if (ws->resident_pool != nullptr) {
+            ws->resident_pool->release_compute_zone();
+        }
+        if (error) *error = "批量 MoE 不可用: " + mxfail;
+        return false;
+    }
+    block_profile().moe_experts_ms +=
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - _t_exp0).count();
+
+    // ---- 5. out 下载 ----
+    // 先打一句**不碰 CUDA** 的日志，再调 cudaGetDevice。
+    // 否则分不清「卡在上一句」还是「卡在第一个 CUDA 调用上」——
+    // 前者说明代码没走到这，后者说明 CUDA 上下文已经被挂住了。
+    if (kTrace) {
+        std::fprintf(stderr, "[PF] out 下载 开始 n_tok=%d\n", n_tok);
+        std::fflush(stderr);
+        int dev_now = -1;
+        const cudaError_t ed = cudaGetDevice(&dev_now);
+        std::fprintf(stderr, "[PF] out 下载 cudaGetDevice=%d dev=%d\n",
+                     static_cast<int>(ed), dev_now);
+        std::fflush(stderr);
+    }
+    // 汇总：每张卡各有一份 out，逐卡下载后**累加**到 out_all。
+    for (int32_t tk = 0; tk < n_tok; ++tk) {
+        std::memset(out_all + static_cast<int64_t>(tk) * out_stride, 0,
+                    static_cast<size_t>(dim) * sizeof(float));
+    }
+    {
+        std::vector<float> dl(static_cast<size_t>(dim), 0.0f);
+        for (size_t si = 0; si < streams.size(); ++si) {
+            if (streams[si] == nullptr || devbufs[si].out == nullptr) continue;
+            (void)cudaSetDevice(devbufs[si].dev);
+            if (cudaStreamSynchronize(matvec_stream()) != cudaSuccess) {
+                if (error) *error = "batch: 同步失败";
+                return false;
+            }
+            for (int32_t tk = 0; tk < n_tok; ++tk) {
+                const cudaError_t e =
+                    cudaMemcpy(dl.data(),
+                               devbufs[si].out + static_cast<int64_t>(tk) * dim,
+                               static_cast<size_t>(dim) * sizeof(float),
+                               cudaMemcpyDeviceToHost);
+                if (e != cudaSuccess) {
+                    if (kTrace) {
+                        std::fprintf(stderr, "[PF] out 下载 tk=%d 失败: %s\n", tk,
+                                     cudaGetErrorString(e));
+                        std::fflush(stderr);
+                    }
+                    if (error) *error = "batch: out 下载失败";
+                    return false;
+                }
+                for (int32_t i = 0; i < dim; ++i) {
+                    out_all[static_cast<int64_t>(tk) * out_stride + i] +=
+                        dl[static_cast<size_t>(i)];
+                }
+            }
+        }
+    }
+    if (kTrace) {
+        std::fprintf(stderr, "[PF] out 下载 已入队，准备同步\n");
+        std::fflush(stderr);
+    }
+    {
+        const cudaError_t e = cudaStreamSynchronize(matvec_stream());
+        if (e != cudaSuccess) {
+            if (kTrace) {
+                std::fprintf(stderr, "[PF] out 下载 同步失败: %s\n",
+                             cudaGetErrorString(e));
+                std::fflush(stderr);
+            }
+            if (error) *error = "batch: 同步失败";
+            return false;
+        }
+    }
+    if (kTrace) {
+        std::fprintf(stderr, "[PF] out 下载 同步完成\n");
+        std::fflush(stderr);
+    }
+
+    // ---- CPU lane 执行它那一份任务（必须在 out 下载之后）----
+    //
+    // 每个任务 = 一个专家 + 一批 (token, 路由权重)。
+    // 用独立的 workspace，避免和 GPU 那段共用 down_out 打架。
+    // 累加进 out_all 用的是 axpy（+=），所以必须排在步骤 5 的**覆盖式**
+    // cudaMemcpyAsync 之后，否则会被冲掉（原来就是这个 bug）。
+    if (kEnableS2 && n_cpu_tasks > 0) {
+        MoeWorkspace cpu_ws;
+        cpu_ws.reserve(p);
+        // 关键：CPU lane 必须**只**用 CPU。
+        // 否则 expert_forward 会走 gpu_swiglu_ffn → matvec_stream()，
+        // 与主线程共用同一条流和同一个常驻池，产生竞态（结果不可复现）。
+        cpu_ws.force_cpu = true;
+        std::vector<float> buf(static_cast<size_t>(dim), 0.0f);
+        std::vector<std::thread> cpu_ths;
+        cpu_ths.reserve(static_cast<size_t>(n_cpu_tasks));
+        std::atomic<int32_t> cpu_fail{0};
+        for (int32_t ci = n_gpu_tasks; ci < plan.n_tasks(); ++ci) {
+            cpu_ths.emplace_back([&, ci]() {
+                const UnionTask& task =
+                    plan.tasks[static_cast<size_t>(order[static_cast<size_t>(ci)])];
+                if (cpu_fail.load() != 0) return;
+                if (kTrace) {
+                    std::fprintf(stderr,
+                                 "[PF] cpu task %d expert=%d n_tok=%d\n", ci,
+                                 task.expert, task.n_tokens());
+                    std::fflush(stderr);
+                }
+                ExpertWeights ew;
+                std::string e1;
+                if (!slice_expert(w, task.expert, &ew, &e1)) {
+                    ++cpu_fail;
+                    return;
+                }
+                for (int32_t m = 0; m < task.n_tokens(); ++m) {
+                    const int32_t tk = task.tokens[static_cast<size_t>(m)];
+                    const float* xt = x_all + static_cast<int64_t>(tk) * x_stride;
+                    std::string e2;
+                    if (!expert_forward(ew, p, xt, &cpu_ws, buf.data(), &e2)) {
+                        ++cpu_fail;
+                        return;
+                    }
+                    axpy_f32(out_all + static_cast<int64_t>(tk) * out_stride,
+                             buf.data(),
+                             task.weights[static_cast<size_t>(m)], dim);
+                }
+            });
+        }
+        for (auto& th : cpu_ths) th.join();
+        if (cpu_fail.load() != 0) {
+            if (error) *error = "batch: CPU lane 专家计算失败";
+            return false;
+        }
+        if (kTrace) {
+            std::fprintf(stderr, "[PF] cpu lane 完成 %d 个任务（在 out 下载之后）\n",
+                         n_cpu_tasks);
+            std::fflush(stderr);
+        }
+    }
+
+    // 逐 token 比较（放在 D2H 下载和 CPU lane 累加之后，才是有效比较）：
+    // 并集实际结果 out_all vs 主机精确累加 g_acc_sum。
+    // 只含路由专家（include_shared=false），所以能把「并集累加」和
+    // 「调用方加共享专家」两件事分开。
+    if (kMicroAll && !g_acc_sum.empty()) {
+        for (int32_t tk = 0; tk < n_tok; ++tk) {
+            double mx = 0.0;
+            for (int32_t i = 0; i < dim; ++i) {
+                const double d = std::fabs(
+                    static_cast<double>(
+                        out_all[static_cast<int64_t>(tk) * out_stride + i]) -
+                    static_cast<double>(
+                        g_acc_sum[static_cast<size_t>(tk) * dim +
+                                  static_cast<size_t>(i)]));
+                if (d > mx) mx = d;
+            }
+            std::fprintf(stderr,
+                         "[SUM] layer=%2d tok=%d 并集vs精确 最大差 %.3e\n",
+                         ws->last_layer, tk, mx);
+        }
+        std::fflush(stderr);
+    }
+
+    // ---- 6. 逐 token 加共享专家（与单 token 路径一致：不乘路由权重）----
+    //
+    // include_shared=false 时整段跳过，由调用方用**每个 token 自己的**
+    // ffn_ws 去做（与单 token 路径完全同构）。
+    //
+    // 为什么必须能跳过：这里用的是调用方那个共享的 ws，实测
+    // expert_forward(w.shared, ...) 第一次调用就挂死（日志停在
+    // "[PF] 共享专家 tok 0 begin" 再也不返回）。和上面内部递归回退是同一类
+    // 根因 —— 共享 workspace 不能拿来做需要 per-token 状态的子层计算。
+    if (include_shared) {
+        auto st0 = std::chrono::steady_clock::now();
+        for (int32_t tk = 0; tk < n_tok; ++tk) {
+            const float* xt = x_all + static_cast<int64_t>(tk) * x_stride;
+            if (kTrace) {
+                std::fprintf(stderr, "[PF] 共享专家 tok %d begin\n", tk);
+                std::fflush(stderr);
+            }
+            if (!expert_forward(w.shared, p, xt, ws, ws->down_out.data(),
+                                error)) {
+                if (error && error->empty()) *error = "batch: 共享专家失败";
+                return false;
+            }
+            if (kTrace) {
+                std::fprintf(stderr, "[PF] 共享专家 tok %d end\n", tk);
+                std::fflush(stderr);
+            }
+            add_f32(out_all + static_cast<int64_t>(tk) * out_stride,
+                    ws->down_out.data(), dim);
+        }
+        block_profile().moe_shared_ms +=
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - st0).count();
+    }
+
+    // ---- 7. 三区：释放计算区 ----
+    //
+    // 只有本函数自己把活干完了才释放。include_shared=false 时共享专家由调用方
+    // 接着做，它还要用这个计算区 —— 这里先释放会让它拿不到区而挂住。
+    // 所有权跟「谁做最后一步」走。
+    if (include_shared && ws->resident_pool != nullptr) {
+        ws->resident_pool->release_compute_zone();
+    }
+    return true;
 }
 
 bool moe_forward_token(const MoeWeights& w, const MoeParams& p,

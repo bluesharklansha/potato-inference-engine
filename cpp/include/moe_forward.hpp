@@ -140,6 +140,14 @@ struct MoeWorkspace {
     /// 非空时优先于 expert_stream。单卡时只有一个元素，行为不变。
     std::vector<ExpertStream*> expert_streams;
 
+    /// 强制 expert_forward 走 CPU 路径，禁止 GPU 快路径。
+    ///
+    /// 给「CPU lane」用：lane 的语义就是在 CPU 上算。如果它偷偷走
+    /// gpu_swiglu_ffn（→ matvec_stream()），就会和主线程在同一条流、
+    /// 同一个常驻池上并发 —— 实测同一份输入 l2 在 1056~1380 之间漂，
+    /// 结果不可复现。置 true 后 lane 完全不碰 CUDA。
+    bool force_cpu = false;
+
     /// 可选的六层调度器。
     ///
     /// 非空时，每层 MoE 前向会先向调度器要一份 TokenPlan：
@@ -186,6 +194,27 @@ struct MoeWorkspace {
 bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                        const float* x, MoeWorkspace* ws, float* out,
                        std::string* error = nullptr);
+
+/// 一批 token 的 MoE 前向（S2：专家并集派任务）。
+///
+/// 与 moe_forward_token 的区别：那个是「1 个 token」，这里是「n_tok 个 token」。
+/// 派任务机制不变 —— 仍然是逐个专家认领，只是每个专家只搬一次权重，
+/// 对它名下的一批 (token, 路由权重) 各算一次。
+///
+///   x_all   [n_tok][x_stride]  host
+///   out_all [n_tok][out_stride] host，调用方负责初值（本函数内部会清零后重写）
+///
+/// 前置条件不满足（无常驻池 / 无 GPU 流 / 专家放不下）时返回 false，
+/// 调用方应回退到逐 token 调 moe_forward_token。
+/// include_shared=false 时**不**在内部加共享专家，由调用方用每个 token
+/// 自己的 MoeWorkspace 去做（与单 token 路径同构）。
+/// 原因：共享专家的 expert_forward 需要 per-token 的 workspace 状态，
+/// 拿调用方那个共享 ws 做会挂死（实测第一次调用就不返回）。
+bool moe_forward_batch(const MoeWeights& w, const MoeParams& p,
+                       const float* x_all, int32_t x_stride, int32_t n_tok,
+                       MoeWorkspace* ws, float* out_all, int32_t out_stride,
+                       std::string* error = nullptr,
+                       bool include_shared = true);
 
 /// 单个专家的前向：out = down(swiglu(gate(x), up(x)))
 bool expert_forward(const ExpertWeights& e, const MoeParams& p,

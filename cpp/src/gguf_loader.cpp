@@ -458,7 +458,8 @@ const uint8_t* GgufLoader::data(const TensorRef& t) const {
     return m.base + t.offset_in_split;
 }
 int64_t GgufLoader::warm_up_all(
-    const std::function<void(int64_t, int64_t, int32_t)>& on_progress) const {
+    const std::function<void(int64_t, int64_t, int32_t)>& on_progress,
+    int64_t max_bytes) const {
     if (!impl_) return 0;
 
     // 按分片汇总要 touch 的范围，再按 offset 升序读。
@@ -475,6 +476,19 @@ int64_t GgufLoader::warm_up_all(
             continue;
         }
         if (t.n_bytes <= 0) continue;
+        // engram 表默认**照常预热**：实测它作为 mmap 页缓存命中时最便宜
+        // （engram 每 token 约 23 ms），而放进它自己的 LRU 缓冲反而更贵
+        // （52~113 ms，因为要走拷贝）。
+        //   权重预热 198.7 GiB（含表页）+ engram 1 GiB  -> 0.63 s/token  ← 最优
+        //   权重预热 114 GiB（排除表）+ engram 75 GiB   -> 0.82 s/token
+        //   不预热权重 + engram 100 GiB                -> 3.0  s/token
+        // 内存紧张、需要保证权重一定常驻时，用 DSV41_WARM_SKIP_ENGRAM=1 排除。
+        static const bool kSkipEngram =
+            std::getenv("DSV41_WARM_SKIP_ENGRAM") != nullptr;
+        if (kSkipEngram &&
+            t.name.find("per_layer_token_embd") != std::string::npos) {
+            continue;
+        }
         per_shard[static_cast<size_t>(t.split_index)].push_back(
             {t.offset_in_split, t.offset_in_split + t.n_bytes});
     }
@@ -500,6 +514,11 @@ int64_t GgufLoader::warm_up_all(
 
         for (const auto& r : ranges) {
             for (int64_t off = r.begin; off < r.end; off += kChunk) {
+                // 到达容量上限就停：剩下的页留在磁盘（L5），
+                // 需要时再按层次回落。绝不把内存吃到底（本机无页面文件）。
+                if (max_bytes > 0 && done >= max_bytes) {
+                    return done;
+                }
                 const int64_t len = (std::min)(kChunk, r.end - off);
                 const uint8_t* p = m.base + off;
 

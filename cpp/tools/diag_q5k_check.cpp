@@ -48,7 +48,7 @@ using namespace dsv41;
 namespace {
 
 // ---------------------------------------------------------------------------
-// 参考实现：逐行照抄 llama.cpp（ggml/src/ggml-quants.c）
+// 参考实现：逐行照抄 llama.cpp（E:\llamacpp-upstream\ggml\src\ggml-quants.c）
 //
 // 刻意**不复用**引擎的 dequant.hpp，连结构体都重新声明一遍，
 // 这样一旦引擎的结构体布局或位切片写错，两边就会出现差异。
