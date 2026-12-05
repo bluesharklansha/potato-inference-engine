@@ -178,6 +178,28 @@ bool block_forward_pre_moe(const BlockWeights& w, const BlockParams& p,
                            LayerKvCache* cache, BlockWorkspace* ws,
                            std::string* error = nullptr);
 
+/// 把本层的压缩/索引状态接到工作区上（逐 token 与批量两条路径共用）
+void make_attn_compress_state(const BlockWeights& w, const BlockParams& p,
+                              BlockWorkspace* ws, AttnCompressState* cst);
+
+/// attention 子层的**前半**：residual / mhc mixes / hc_pre / attn_norm。
+///
+/// 结束后 `ws->norm_out` 就是 attention 的输入（长度 dim）。
+/// 批量 prefill 需要在「逐 token 算输入」与「批量算 attention」之间切开，
+/// 所以把 pre_moe 拆成 in / out 两半；block_forward_pre_moe 仍是它们的组合，
+/// 逐 token 路径的行为完全不变。
+bool block_forward_attn_in(const BlockWeights& w, const BlockParams& p,
+                           float* stream, const float* pre_mix,
+                           BlockWorkspace* ws, std::string* error = nullptr);
+
+/// attention 子层的**后半** + FFN 前半：hc_post(attn) → ffn mixes → ffn_norm。
+///
+/// 进来前 `ws->sub_out` 必须是 attention 的输出；结束后 `ws->norm_out`
+/// 是 MoE 的输入。
+bool block_forward_attn_out(const BlockWeights& w, const BlockParams& p,
+                            float* stream, BlockWorkspace* ws,
+                            std::string* error = nullptr);
+
 /// 一段 block 前向的后半：消费 ws->sub_out（MoE 输出），完成 hc_post 与输出。
 bool block_forward_post_moe(const BlockWeights& w, const BlockParams& p,
                             float* stream, const float* pre_mix,

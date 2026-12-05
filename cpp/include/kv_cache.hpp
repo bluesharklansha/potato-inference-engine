@@ -77,6 +77,17 @@ public:
     /// out 长度 head_dim。
     bool read_window(int32_t slot, float* out) const;
 
+    // ---- 诊断：整条滑窗的字节快照 ----
+    //
+    // 只有 DSV41_AB_ATTN 的对拍需要它：批量路径会一次写入 n 个位置，
+    // 而逐 token 的参考实现必须在「写之前」的缓存上重算一遍。
+    // 存的是编码后的原始字节（I8 时 128 x 544 = 68 KB），不做任何解释。
+    [[nodiscard]] int64_t window_bytes() const noexcept {
+        return static_cast<int64_t>(window_.size());
+    }
+    bool save_window(std::vector<uint8_t>* dst) const;
+    bool restore_window(const std::vector<uint8_t>& src);
+
     // ---- 压缩 ----
 
     /// 写入第 group 个压缩 latent（长度 head_dim）。

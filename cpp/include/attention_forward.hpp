@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 // attention_forward.hpp —— 单层注意力的完整前向
 //
 // 严格对齐官方 model.py 的 Attention.forward（行 766-793）：
@@ -208,11 +208,83 @@ struct AttnWorkspace {
 /// out:          输出，长度 dim
 ///
 /// 只处理「一个 token」的情形，这是 decode 的主路径。
-/// prefill 需要一次处理多个 token，此处不实现（留待后续）。
+/// 批量 prefill 走 attn_forward_batch（见下），两者数值等价。
 bool attn_forward_token(const AttnWeights& w, const AttnParams& p,
                         const float* x, int64_t pos, LayerKvCache* cache,
                         AttnWorkspace* ws, float* out,
                         std::string* error = nullptr,
                         AttnCompressState* comp = nullptr);
+
+// ============================================================================
+// 批量 prefill：n 个 token 的注意力一次算完
+// ============================================================================
+//
+// 为什么需要：
+//   attn_forward_token 在 prefill 里被调用 n 次，其中有四段是「每 token 重做
+//   一遍同一件事」：
+//     1. 把整个滑窗（window_size × head_dim）从 KV 缓存解出来   —— n 遍
+//     2. 把所有压缩 latent 解出来                              —— n 遍
+//     3. sparse_attn 每个 query 重扫一遍同一张 kv 表            —— n 遍
+//     4. wo_a（8 组）/ wo_b 读同一份权重                        —— n 遍
+//
+// 批量化的语义定义（与逐 token 严格等价）：
+//   * 滑窗快照只取 **pos0 之前**写入的槽 —— 环里那时写的是 pos0-1 及更早，
+//     对批内每个 token 都可见（本批还没写）。
+//     t 号 token 要丢掉快照里最旧的 t+1 个位置（它们已滑出它的窗口）。
+//   * 本批 n 个 KV 作为 kv 表的额外 n 行追加在快照之后，
+//     t 号 token 只能看到其中 0..t 这 t+1 行 —— 这就是因果掩码。
+//   * 压缩 latent 追加在最后，按 t 号 token 自己的 compress_len 裁剪。
+//   可见集合的排列顺序（旧→新）与逐 token 路径完全相同，所以逐位等价是可达的。
+struct AttnBatchInputs {
+    /// 逐 token 的预投影（S1 批量内核算好的），三个全非空才生效。
+    const float* qr = nullptr;   // [n * q_lora_rank]，已 q_norm
+    const float* q = nullptr;    // [n * n_heads * head_dim]
+    const float* kv = nullptr;   // [n * head_dim]，已 kv_norm
+};
+
+/// 批内单个 token 的上下文
+struct AttnBatchToken {
+    const float* x = nullptr;          // 输入（已做 attn_norm），长度 dim
+    float* out = nullptr;              // 输出，长度 dim
+    AttnWorkspace* ws = nullptr;       // 复用暂存（compress/indexer 需要）
+    AttnCompressState* comp = nullptr; // 压缩状态；ratio=0 的层传 nullptr
+};
+
+/// 批量注意力的工作区（n 个 token 一次）
+struct AttnBatchWorkspace {
+    std::vector<float> q;         // n * n_heads * head_dim
+    std::vector<float> kv;        // n * head_dim
+    std::vector<float> o;         // n * n_heads * head_dim
+    std::vector<float> o_cat;     // n * o_groups * o_lora_rank
+    std::vector<float> kv_table;  // (window + n + compress) * head_dim
+    std::vector<int32_t> idx;     // n * idx_stride，每行 = 滑窗 + 本批 + 压缩
+    int32_t idx_stride = 0;
+    /// 每 token 的压缩位置编号（组号，未经 KV 表偏移）；n * cidx_stride
+    std::vector<int32_t> cidx;
+    int32_t cidx_stride = 0;
+    /// 滑窗快照的环序索引（最旧→最新；未写过的槽为 -1），长度 window_size
+    std::vector<int32_t> snap;
+    /// 每 token 的 compress_len（可见压缩位置数）与 indexer 结果宽度
+    std::vector<int32_t> clen;
+    std::vector<int32_t> cwid;
+    /// 逐 token 路径用的拼接索引（A/B 对拍时用；平时不分配）
+    std::vector<int32_t> all_idx;
+    /// softmax 的 running max / sum：[n * n_heads]
+    std::vector<float> smax;
+    std::vector<float> ssum;
+    std::vector<float> row_buf;
+
+    void reserve(const AttnParams& p, int32_t dim, int32_t n,
+                 int32_t max_compress);
+};
+
+/// n 个 token 的注意力前向（批量 prefill）。
+///
+/// toks[t]: 第 t 个 token 的上下文，pos = pos0 + t（t 升序、必须连续）。
+/// 返回后 KV 缓存已按 pos 升序写好，与逐 token 调 attn_forward_token 等价。
+bool attn_forward_batch(const AttnWeights& w, const AttnParams& p,
+                        const AttnBatchToken* toks, int32_t n, int64_t pos0,
+                        LayerKvCache* cache, const AttnBatchInputs& in,
+                        AttnBatchWorkspace* ws, std::string* error = nullptr);
 
 }  // namespace dsv41

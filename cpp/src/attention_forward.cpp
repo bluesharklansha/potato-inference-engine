@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 // attention_forward.cpp
 // ============================================================================
 #include "attention_forward.hpp"
@@ -22,6 +22,7 @@
 #include <cmath>
 #include <vector>
 #include <cstring>
+#include <algorithm>
 
 namespace dsv41 {
 namespace {
@@ -353,6 +354,381 @@ void rope_tail(float* v, int32_t total, int32_t rot_dim, int64_t pos,
 
 }  // namespace
 
+// ============================================================================
+// 三条路径共用的三段实现
+//
+// 抽出来的动机：逐 token（decode/prefill）与批量 prefill 必须走**同一份**
+// 压缩/索引逻辑和同一份输出投影，否则两条路会慢慢跑偏（历史上已经发生过
+// 一次：「读层 24/28/32/36 整块跳过 indexer」）。
+// ============================================================================
+namespace {
+
+/// ratio>0 的层：compressor + indexer + 写压缩缓存（原第 6 段，行为不变）
+///
+/// 顺序很重要（官方注释：latent 必须在加 RoPE 之前给 indexer）：
+///   a) compressor 产出 latent（仅 kv_source 层）
+///   b) indexer 用 **未旋转** 的 latent 生成 index key
+///   c) latent 加 RoPE 后写入压缩缓存
+///   d) indexer 打分为每个 query 选压缩位置
+///
+/// 输出：
+///   out_idx    压缩位置编号（**组号** 0..compress_len-1，-1 表示无效）
+///   out_width  有效个数；0 表示本层没有 indexer 结果（调用方按「全部可见」处理）
+///   out_len    compress_len = (pos+1)/ratio，即本 token 能看到多少个压缩位置
+bool attn_compress_token(const AttnParams& p, const float* x, int64_t pos,
+                         LayerKvCache* cache, AttnWorkspace* ws,
+                         AttnCompressState* comp, std::vector<int32_t>* out_idx,
+                         int32_t* out_width, int64_t* out_len,
+                         std::string* error) {
+    (void)error;
+    out_idx->clear();
+    *out_width = 0;
+    *out_len = 0;
+
+    auto* cw = static_cast<const CompressWeights*>(comp->compress_weights);
+    auto* cws = static_cast<CompressWorkspace*>(comp->compress_ws);
+    auto* iws = static_cast<IndexWorkspace*>(comp->index_ws);
+
+    const int64_t end_pos = pos + 1;
+    const int64_t compress_len = end_pos / p.compress_ratio;
+
+    CompressParams cp;
+    cp.dim = 5120;
+    cp.head_dim = p.head_dim;
+    cp.rope_head_dim = p.rope_head_dim;
+    cp.q_lora_rank = p.q_lora_rank;
+    cp.compress_ratio = p.compress_ratio;
+    cp.norm_eps = p.norm_eps;
+    cp.compress_rope_theta = p.compress_rope_theta;
+    cp.index_n_heads = 32;
+    cp.index_head_dim = (comp->index_head_dim > 0) ? comp->index_head_dim : 128;
+    cp.index_topk = p.index_topk;
+
+    if (cw && cws && comp->is_kv_source && cache->compress_ratio() > 0) {
+        float* latent = ws->lat_buf.data();
+        if (compressor_step(*cw, cp, x, pos, cws, latent, nullptr)) {
+            // index key 由未旋转的 latent 生成
+            if (comp->is_index_source && comp->index_k_table && iws &&
+                cw->indexer_valid()) {
+                if (matvec_quant(cw->indexer_attn_k, latent,
+                                 iws->k_idx.data(), &iws->row_buf)) {
+                    // 复用 score_buf 前半段做临时拷贝
+                    float* kn = ws->kn_buf.data();
+                    std::memcpy(kn, iws->k_idx.data(),
+                                static_cast<size_t>(cp.index_head_dim) *
+                                    sizeof(float));
+                    rms_norm(kn, cw->indexer_k_norm.data(),
+                             iws->k_idx.data(), cp.index_head_dim,
+                             p.norm_eps);
+                    const int64_t grp = pos / p.compress_ratio;
+                    // RoPE 位置 ≠ 缓存下标。
+                    // 官方 model.py:542：decode 时 freqs 取
+                    //   self.freqs_cis[start_pos + 1 - ratio]
+                    // 即圆整到本组第一个 token 的绝对位置。
+                    const int64_t grope = pos + 1 - p.compress_ratio;
+                    // theta 也必须与压缩 latent 相同（官方共用 self.freqs_cis，
+                    // 而它按 compress_ratio 选 compress_rope_theta）。
+                    write_index_key(iws, comp->index_k_table,
+                                    comp->index_k_positions,
+                                    cp.index_head_dim, p.rope_head_dim,
+                                    grp, grope, p.compress_rope_theta);
+                }
+            }
+            // latent 的 fp4 模拟量化 + RoPE + 写缓存
+            //
+            // 官方 model.py:759-761 的顺序：apply_rotary_emb -> fp4_act_quant
+            // -> 写缓存，两步都在 write_compress_latent 内部按官方顺序完成
+            // （fp4_after_rope=true）。indexer 用的是**未量化未旋转**的
+            // latent，所以这两步必须在 indexer 之后。
+            const int64_t grp = pos / p.compress_ratio;
+            const int64_t grope = pos + 1 - p.compress_ratio;
+            write_compress_latent(cache, latent, p.head_dim,
+                                  p.rope_head_dim, grp, grope,
+                                  p.compress_rope_theta,
+                                  /*fp4_after_rope=*/true);
+        }
+    }
+
+    *out_len = compress_len;
+    if (compress_len > 0 && iws && cw && cw->indexer_valid() &&
+        comp->is_index_source && comp->index_k_table) {
+        // index_source 层自己打分
+        iws->reserve(cp, compress_len);
+        if (ws->score_buf.size() < static_cast<size_t>(compress_len)) {
+            ws->score_buf.resize(static_cast<size_t>(compress_len), 0.0f);
+        }
+        float* scores = ws->score_buf.data();
+        if (indexer_scores_layer(*cw, cp, ws->qr.data(), x,
+                                 comp->index_k_table,
+                                 static_cast<int32_t>(compress_len), pos,
+                                 iws, scores, nullptr)) {
+            std::vector<int32_t>& tk = ws->topk_buf;
+            tk.clear();
+            int32_t tw = 0;
+            indexer_topk(scores, 1,
+                         static_cast<int32_t>(compress_len), p.index_topk,
+                         static_cast<int32_t>(compress_len), 0, &tk, &tw);
+            comp->out_topk = tk;
+            comp->out_topk_width = tw;
+            *out_idx = tk;
+            *out_width = tw;
+        }
+    } else if (comp->shared_topk && comp->shared_topk_width > 0) {
+        // 非 index_source 层复用上游结果
+        *out_idx = *comp->shared_topk;
+        *out_width = comp->shared_topk_width;
+    }
+    return true;
+}
+
+/// o（已逆 RoPE）→ act_quant(o) → wo_a 8 组块对角 → wo_b，写 out（dim）
+///
+/// 原第 9b/10/11 段，行为不变。单独抽出来的原因：批量路径要对 n 个 token
+/// 各做一次，而 wo_a 的 8 组共享一次 GPU 同步这段逻辑很容易抄错。
+bool attn_out_proj(const AttnWeights& w, const AttnParams& p, float* o,
+                   AttnWorkspace* ws, float* out,
+                   std::chrono::steady_clock::time_point t_start,
+                   std::string* error) {
+    const int32_t heads_per_group = p.n_heads / p.o_groups;
+    const int32_t group_in = heads_per_group * p.head_dim;   // 4096
+    const int32_t group_out = p.o_lora_rank;                 // 1024
+
+    // ---- attention 输出的模拟量化（官方 model.py:787）----
+    //
+    // act_quant(o, fp8_block_size, scale_fmt, scale_dtype, True)
+    // 在 wo_a 的 einsum 之前把 o 过一遍 e4m3 舍入。
+    // 官方注释：「convert.py dequantizes it to bf16; quantize/dequantize o
+    // before einsum」。
+    if (std::getenv("DSV41_NO_ACTQ") == nullptr) {
+        // 官方 model.py:786-787：
+        //   o = o.view(bsz, seqlen, self.n_local_groups, -1)     # [*, 8, 4096]
+        //   act_quant(o, fp8_block_size, scale_fmt, scale_dtype, True)
+        // 而 model.py:27 的 fp8_block_size = 32，scale_fmt 非空 -> round_scale=True
+        // （即 MXFP 的 2 的幂 scale）。
+        //
+        // kernel.py:120 的 act_quant 内部 x.view(-1, N) 展平，N 是每行长度，
+        // 所以每个 group（4096 个数）单独做块量化，**不跨 group 边界**。
+        //
+        // 原实现三处错：
+        //   block 128（应 32）、round_scale=false（应 true）、
+        //   把 32768 个数当一维切块因而跨了 group 边界。
+        //
+        // 参照引擎 1017-changes.md:29-30：
+        //   "a server that feeds wo_a a bf16 o runs 1017 off its training numerics"
+        const int32_t group_len = p.n_heads * p.head_dim / p.o_groups;
+        for (int32_t g = 0; g < p.o_groups; ++g) {
+            act_quant_dequant_inplace(o + static_cast<int64_t>(g) * group_len,
+                                      group_len, /*block=*/32,
+                                      /*round_scale=*/true);
+        }
+    }
+
+    const int64_t rb = w.wo_a.row_bytes();
+    // 同时检查 n_in 和 n_out。
+    // 只检查 n_in 的话，如果 n_out 意外是 65536（3D 分支把 shape[2] 乘进去），
+    // 这个检查拦不住，后面按 group_out 切就会越界。
+    const int32_t expect_out = p.o_groups * p.o_lora_rank;   // 8 * 1024 = 8192
+    if (rb <= 0 || w.wo_a.n_in != group_in || w.wo_a.n_out != expect_out) {
+        if (error) {
+            *error = "attn_output_a 形状不符：n_in=" +
+                     std::to_string(w.wo_a.n_in) + " 期望 " +
+                     std::to_string(group_in) + "，n_out=" +
+                     std::to_string(w.wo_a.n_out) + " 期望 " +
+                     std::to_string(expect_out);
+        }
+        return false;
+    }
+
+    // 批量路径：8 组共用一次同步。
+    //
+    // 逐组调 gpu_matvec 会做 8 轮「H2D + GEMV + D2H + 同步」，
+    // 实测 wo 耗时是 wq_b 的 5.4 倍，而两者计算量相近，
+    // 差距几乎全在这 8 次串行往返上。
+    bool groups_done_on_gpu = false;
+    {
+        const int32_t ng = p.o_groups;
+        std::vector<const GpuTensor*> wp(static_cast<size_t>(ng), nullptr);
+        std::vector<const float*> xp(static_cast<size_t>(ng), nullptr);
+        std::vector<float*> yp(static_cast<size_t>(ng), nullptr);
+        bool all = (ng > 0 && ng <= 8);
+        for (int32_t g = 0; all && g < ng; ++g) {
+            if (w.wo_a_groups[g] == nullptr ||
+                !gpu_gemv_supported(w.wo_a_groups[g]->type_id)) {
+                all = false;
+                break;
+            }
+            wp[static_cast<size_t>(g)] = w.wo_a_groups[g];
+            xp[static_cast<size_t>(g)] = o + static_cast<int64_t>(g) * group_in;
+            yp[static_cast<size_t>(g)] =
+                ws->o_cat.data() + static_cast<int64_t>(g) * group_out;
+        }
+        if (all) {
+            std::string gerr;
+            if (gpu_matvec_group(wp.data(), ng, xp.data(), yp.data(), &gerr)) {
+                groups_done_on_gpu = true;
+            } else {
+                // 批量失败就让下面的逐组路径接手，不报错
+                if (error) error->clear();
+            }
+        }
+    }
+
+    for (int32_t g = 0; g < p.o_groups && !groups_done_on_gpu; ++g) {
+        const float* gin = o + static_cast<int64_t>(g) * group_in;
+        float* gout = ws->o_group.data();
+
+        // GPU 优先：每组是一个独立的 4096->1024 量化矩阵。
+        //
+        // 这段 CPU 循环是剩余耗时的主要来源：每层 8192 次 dequant_row，
+        // 40 层累计 33.5 万次。走 GPU 后每组只发一次 GEMV。
+        if (g <= 7 && w.wo_a_groups[g] != nullptr &&
+            gpu_gemv_supported(w.wo_a_groups[g]->type_id)) {
+            if (gpu_matvec(*w.wo_a_groups[g], gin, gout, nullptr)) {
+                std::memcpy(
+                    ws->o_cat.data() + static_cast<int64_t>(g) * group_out,
+                    gout, static_cast<size_t>(group_out) * sizeof(float));
+                continue;
+            }
+        }
+
+        for (int32_t r = 0; r < group_out; ++r) {
+            const int64_t row = static_cast<int64_t>(g) * group_out + r;
+            if (row >= w.wo_a.n_out) {
+                if (error) *error = "attn_output_a 行数不足";
+                return false;
+            }
+            if (!dequant_row(w.wo_a, row, ws->row_buf.data())) {
+                if (error) *error = "attn_output_a 反量化失败";
+                return false;
+            }
+            float acc = 0.0f;
+            for (int32_t i = 0; i < group_in; ++i) {
+                acc += static_cast<float>(ws->row_buf[static_cast<size_t>(i)]) *
+                       static_cast<float>(gin[i]);
+            }
+            gout[r] = static_cast<float>(acc);
+        }
+        std::memcpy(ws->o_cat.data() + static_cast<int64_t>(g) * group_out,
+                    ws->o_group.data(),
+                    static_cast<size_t>(group_out) * sizeof(float));
+    }
+
+    // ---- wo_b：8192 -> 5120 ----
+    //
+    // DSV41_WO_SPLIT=1 时把 wo_a / wo_b 分开计时（每 40 层打一行）。
+    // attn_wo 合计长期在 200 ms 量级，但 wo_a 的 8 组走批量 GPU、
+    // wo_b 是单个 8192x5120，两者必须分开才知道该改哪个。
+    static const bool kWoSplit = (std::getenv("DSV41_WO_SPLIT") != nullptr);
+    static double wo_a_acc = 0.0, wo_b_acc = 0.0;
+    static int wo_cnt = 0;
+    const auto _t_wob = std::chrono::steady_clock::now();
+
+    if (!matvec_quant(w.wo_b, ws->o_cat.data(), out, &ws->row_buf)) {
+        if (error) *error = "wo_b matvec 失败";
+        return false;
+    }
+
+    if (kWoSplit) {
+        const auto _t2 = std::chrono::steady_clock::now();
+        const double wo_b_ms =
+            std::chrono::duration<double, std::milli>(_t2 - _t_wob).count();
+        // t_start 是调用方在 act_quant(o) 之前取的时间戳，
+        // 所以 wo_all 含模拟量化，wo_a = wo_all - wo_b，与拆分前口径一致。
+        const double wo_all_ms =
+            std::chrono::duration<double, std::milli>(_t2 - t_start).count();
+        wo_a_acc += (wo_all_ms - wo_b_ms);
+        wo_b_acc += wo_b_ms;
+        if (++wo_cnt >= 40) {
+            std::fprintf(stderr,
+                         "[WO] 40 层: wo_a %.1f ms (%.3f/层)  wo_b %.1f ms (%.3f/层)\n",
+                         wo_a_acc, wo_a_acc / 40.0, wo_b_acc, wo_b_acc / 40.0);
+            wo_a_acc = wo_b_acc = 0.0;
+            wo_cnt = 0;
+        }
+    }
+    return true;
+}
+
+/// 稀疏注意力的批量版：n_q 个 query 共用同一张 kv 表（对应 sparse_attn）。
+///
+/// **逐位等价性**：每个 (query, head) 的算术次序与 csa2.cpp 的 sparse_attn
+/// 完全一致 —— t 递增、同样的 online softmax 更新、同样的 -1 跳过规则。
+/// 批量化只改「循环的嵌套顺序」（把 n_q 个 query 放进同一趟 kv 遍历），
+/// 不碰任何单个 (m,h) 内部的运算次序，所以 n_q=1 时逐位相同，
+/// n_q>1 时每个 query 的结果也应与单独调用 sparse_attn 逐位相同。
+///
+/// 顺带把 scores_max / sum_exp 从每次调用的 std::vector 分配改成外部缓冲：
+/// 原来每个 query 每次都要分配 2 x 64 个 float。
+void sparse_attn_batch(const float* q, const float* kv, const float* attn_sink,
+                       const int32_t* idx, int32_t idx_stride, int32_t n_q,
+                       int32_t n_kv, int32_t n_heads, int32_t head_dim,
+                       int32_t width, float softmax_scale, float* out,
+                       float* smax_all, float* ssum_all) {
+    // kernel.py 用 -1e30 而不是 -inf（全 -1 的行否则会 exp(-inf-(-inf))=NaN）
+    constexpr float kNegHuge = -1e30f;
+    const int64_t q_stride = static_cast<int64_t>(n_heads) * head_dim;
+
+    for (int32_t m = 0; m < n_q; ++m) {
+        const float* qm = q + static_cast<int64_t>(m) * q_stride;
+        float* om = out + static_cast<int64_t>(m) * q_stride;
+        const int32_t* row = idx + static_cast<int64_t>(m) * idx_stride;
+        float* smax = smax_all + static_cast<int64_t>(m) * n_heads;
+        float* ssum = ssum_all + static_cast<int64_t>(m) * n_heads;
+
+        for (int32_t h = 0; h < n_heads; ++h) {
+            smax[h] = kNegHuge;
+            ssum[h] = 0.0f;
+            float* oh = om + static_cast<int64_t>(h) * head_dim;
+            for (int32_t d = 0; d < head_dim; ++d) oh[d] = 0.0f;
+        }
+
+        // 主循环：逐 KV 位置（次序与 sparse_attn 相同）
+        for (int32_t t = 0; t < width; ++t) {
+            const int32_t kvi = row[t];
+            if (kvi < 0 || kvi >= n_kv) continue;   // -1 表示无内容
+            const float* kvt = kv + static_cast<int64_t>(kvi) * head_dim;
+            for (int32_t h = 0; h < n_heads; ++h) {
+                const float* qh = qm + static_cast<int64_t>(h) * head_dim;
+                float acc = 0.0f;
+                for (int32_t d = 0; d < head_dim; ++d) {
+                    acc += static_cast<float>(qh[d]) * kvt[d];
+                }
+                const float s = static_cast<float>(acc) * softmax_scale;
+                const float new_max = std::max(smax[h], s);
+                const float sc = std::exp(smax[h] - new_max);
+                const float w = std::exp(s - new_max);
+                ssum[h] = ssum[h] * sc + w;
+                float* oh = om + static_cast<int64_t>(h) * head_dim;
+                for (int32_t d = 0; d < head_dim; ++d) {
+                    oh[d] = oh[d] * sc + w * kvt[d];
+                }
+                smax[h] = new_max;
+            }
+        }
+
+        // attn_sink 加进**分母**（kernel.py:382）
+        for (int32_t h = 0; h < n_heads; ++h) {
+            const float sink = attn_sink ? attn_sink[h] : kNegHuge;
+            ssum[h] += std::exp(sink - smax[h]);
+        }
+
+        // 归一化
+        for (int32_t h = 0; h < n_heads; ++h) {
+            float* oh = om + static_cast<int64_t>(h) * head_dim;
+            const float den = ssum[h];
+            if (den > 0.0f) {
+                const float inv = 1.0f / den;
+                for (int32_t d = 0; d < head_dim; ++d) oh[d] *= inv;
+            } else {
+                // 全无效索引 + 无 sink 支撑：输出全零（与训练 kernel 约定一致）
+                for (int32_t d = 0; d < head_dim; ++d) oh[d] = 0.0f;
+            }
+        }
+    }
+}
+
+}  // namespace
+
 bool attn_forward_token(const AttnWeights& w, const AttnParams& p,
                         const float* x, int64_t pos, LayerKvCache* cache,
                         AttnWorkspace* ws, float* out, std::string* error,
@@ -501,123 +877,23 @@ bool attn_forward_token(const AttnWeights& w, const AttnParams& p,
 
     // ---- 6. 压缩路径（ratio > 0 且提供了 comp 状态时）----
     //
-    // 顺序很重要：
+    // compressor / indexer / 写压缩缓存这一整段抽在 attn_compress_token 里，
+    // 与批量路径（attn_forward_batch）共用同一份实现，避免两条路各写一遍。
+    //
+    // 顺序很重要（官方注释：latent 必须在加 RoPE 之前给 indexer）：
     //   a) compressor 产出 latent（仅 kv_source 层）
     //   b) indexer 用 **未旋转** 的 latent 生成 index key
     //   c) latent 加 RoPE 后写入压缩缓存
     //   d) indexer 打分为每个 query 选压缩位置
-    //
-    // 官方注释：latent 必须在加 RoPE 之前给 indexer。
     int64_t compress_used = 0;
     std::vector<int32_t> compress_idxs;
     int32_t compress_idx_width = 0;
 
     const auto _t_comp = attn_ts();
     if (comp && p.compress_ratio > 0) {
-        auto* cw = static_cast<const CompressWeights*>(comp->compress_weights);
-        auto* cws = static_cast<CompressWorkspace*>(comp->compress_ws);
-        auto* iws = static_cast<IndexWorkspace*>(comp->index_ws);
-
-        const int64_t end_pos = pos + 1;
-        const int64_t compress_len = end_pos / p.compress_ratio;
-
-        CompressParams cp;
-        cp.dim = 5120;
-        cp.head_dim = p.head_dim;
-        cp.rope_head_dim = p.rope_head_dim;
-        cp.q_lora_rank = p.q_lora_rank;
-        cp.compress_ratio = p.compress_ratio;
-        cp.norm_eps = p.norm_eps;
-        cp.compress_rope_theta = p.compress_rope_theta;
-        cp.index_n_heads = 32;
-        cp.index_head_dim = (comp->index_head_dim > 0) ? comp->index_head_dim : 128;
-        cp.index_topk = p.index_topk;
-
-        if (cw && cws && comp->is_kv_source && cache->compress_ratio() > 0) {
-            float* latent = ws->lat_buf.data();
-            if (compressor_step(*cw, cp, x, pos, cws, latent, nullptr)) {
-                // index key 由未旋转的 latent 生成
-                if (comp->is_index_source && comp->index_k_table && iws &&
-                    cw->indexer_valid()) {
-                    if (matvec_quant(cw->indexer_attn_k, latent,
-                                     iws->k_idx.data(), &iws->row_buf)) {
-                        // 复用 score_buf 前半段做临时拷贝
-                        float* kn = ws->kn_buf.data();
-                        std::memcpy(kn, iws->k_idx.data(),
-                                    static_cast<size_t>(cp.index_head_dim) *
-                                        sizeof(float));
-                        rms_norm(kn, cw->indexer_k_norm.data(),
-                                 iws->k_idx.data(), cp.index_head_dim,
-                                 p.norm_eps);
-                        const int64_t grp = pos / p.compress_ratio;
-                        // RoPE 位置 ≠ 缓存下标。
-                        // 官方 model.py:542：decode 时 freqs 取
-                        //   self.freqs_cis[start_pos + 1 - ratio]
-                        // 即圆整到本组第一个 token 的绝对位置。
-                        const int64_t grope = pos + 1 - p.compress_ratio;
-                        // theta 也必须与压缩 latent 相同（官方共用 self.freqs_cis，
-                        // 而它按 compress_ratio 选 compress_rope_theta）。
-                        // 原来传 p.rope_theta=10000 是错的，应为 160000。
-                        write_index_key(iws, comp->index_k_table,
-                                        comp->index_k_positions,
-                                        cp.index_head_dim, p.rope_head_dim,
-                                        grp, grope, p.compress_rope_theta);
-                    }
-                }
-                // latent 的 fp4 模拟量化（官方 model.py:761）
-                //
-                // 官方顺序：
-                //   fp4_act_quant(latent, 16, True, scale_dtype=e4m3)
-                //   apply_rotary_emb(latent[..., -rd:], freqs)
-                //   compress_kv_cache[...] = latent
-                //
-                // 即先量化-反量化，再加 RoPE，再写缓存。
-                // 注意：indexer 用的是**未量化未旋转**的 latent，
-                // 所以这一步必须在 indexer 之后、写缓存之前。
-                // 官方 model.py:759-761 的顺序：apply_rotary_emb -> fp4_act_quant
-                // -> 写缓存。两步现在都在 write_compress_latent 内部按官方顺序
-                // 完成（fp4_after_rope=true）。indexer 用的是**未量化未旋转**的
-                // latent，所以这两步必须在 indexer 之后。
-
-                // latent 加 RoPE 写入缓存
-                const int64_t grp = pos / p.compress_ratio;
-                // 同上：RoPE 位置是 pos+1-ratio（官方 model.py:542），不是 grp。
-                const int64_t grope = pos + 1 - p.compress_ratio;
-                write_compress_latent(cache, latent, p.head_dim,
-                                      p.rope_head_dim, grp, grope,
-                                      p.compress_rope_theta,
-                                      /*fp4_after_rope=*/true);
-            }
-        }
-
-        compress_used = compress_len;
-        if (compress_len > 0 && iws && cw && cw->indexer_valid() &&
-            comp->is_index_source && comp->index_k_table) {
-            // index_source 层自己打分
-            iws->reserve(cp, compress_len);
-            if (ws->score_buf.size() < static_cast<size_t>(compress_len)) {
-                ws->score_buf.resize(static_cast<size_t>(compress_len), 0.0f);
-            }
-            float* scores = ws->score_buf.data();
-            if (indexer_scores_layer(*cw, cp, ws->qr.data(), x,
-                                     comp->index_k_table,
-                                     static_cast<int32_t>(compress_len), pos,
-                                     iws, scores, nullptr)) {
-                std::vector<int32_t>& tk = ws->topk_buf;
-                tk.clear();
-                int32_t tw = 0;
-                indexer_topk(scores, 1,
-                             static_cast<int32_t>(compress_len), p.index_topk,
-                             static_cast<int32_t>(compress_len), 0, &tk, &tw);
-                comp->out_topk = tk;
-                comp->out_topk_width = tw;
-                compress_idxs = tk;
-                compress_idx_width = tw;
-            }
-        } else if (comp->shared_topk && comp->shared_topk_width > 0) {
-            // 非 index_source 层复用上游结果
-            compress_idxs = *comp->shared_topk;
-            compress_idx_width = comp->shared_topk_width;
+        if (!attn_compress_token(p, x, pos, cache, ws, comp, &compress_idxs,
+                                 &compress_idx_width, &compress_used, error)) {
+            return false;
         }
     }
 
@@ -846,172 +1122,13 @@ bool attn_forward_token(const AttnWeights& w, const AttnParams& p,
 
     const auto _t_wo = attn_ts();
 
-    // ---- 9b. attention 输出的模拟量化（官方 model.py:787）----
+    // ---- 9b/10/11. 输出投影：act_quant(o) -> wo_a（8 组）-> wo_b ----
     //
-    // act_quant(o, fp8_block_size, scale_fmt, scale_dtype, True)
-    // 在 wo_a 的 einsum 之前把 o 过一遍 e4m3 舍入。
-    // 官方注释：「convert.py dequantizes it to bf16; quantize/dequantize o
-    // before einsum」。
-    if (std::getenv("DSV41_NO_ACTQ") == nullptr) {
-        // 官方 model.py:786-787：
-        //   o = o.view(bsz, seqlen, self.n_local_groups, -1)     # [*, 8, 4096]
-        //   act_quant(o, fp8_block_size, scale_fmt, scale_dtype, True)
-        // 而 model.py:27 的 fp8_block_size = 32，scale_fmt 非空 -> round_scale=True
-        // （即 MXFP 的 2 的幂 scale）。
-        //
-        // kernel.py:120 的 act_quant 内部 x.view(-1, N) 展平，N 是每行长度，
-        // 所以每个 group（4096 个数）单独做块量化，**不跨 group 边界**。
-        //
-        // 原实现三处错：
-        //   block 128（应 32）、round_scale=false（应 true）、
-        //   把 32768 个数当一维切块因而跨了 group 边界。
-        //
-        // 参照引擎 1017-changes.md:29-30：
-        //   "a server that feeds wo_a a bf16 o runs 1017 off its training numerics"
-        const int32_t group_len = p.n_heads * p.head_dim / p.o_groups;
-        for (int32_t g = 0; g < p.o_groups; ++g) {
-            act_quant_dequant_inplace(
-                ws->o.data() + static_cast<int64_t>(g) * group_len,
-                group_len, /*block=*/32, /*round_scale=*/true);
-        }
-    }
-
-    // ---- 10. wo_a：8 组块对角 ----
-    //
-    // attn_output_a 形状 (4096, 8192)：
-    //   in = 4096 = o_groups(8) * (n_heads/o_groups=8) * head_dim(512) / ?
-    //   实际每组输入 8 头 x 512 = 4096，输出 1024
-    //   张量布局：dims[0]=4096 是组内输入，dims[1]=8192 是 8 组 x 1024
-    //
-    // 所以第 g 组的权重是 wo_a.data 中 offset = g * 1024 行、每行 4096 个元素。
-    // 用 QuantWeight 的 n_in/n_out 无法直接表达，这里手工按组切。
-    const int32_t heads_per_group = p.n_heads / p.o_groups;
-    const int32_t group_in = heads_per_group * p.head_dim;   // 4096
-    const int32_t group_out = p.o_lora_rank;                 // 1024
-
-    const int64_t rb = w.wo_a.row_bytes();
-    // 同时检查 n_in 和 n_out。
-    // 只检查 n_in 的话，如果 n_out 意外是 65536（3D 分支把 shape[2] 乘进去），
-    // 这个检查拦不住，后面按 group_out 切就会越界。
-    const int32_t expect_out = p.o_groups * p.o_lora_rank;   // 8 * 1024 = 8192
-    if (rb <= 0 || w.wo_a.n_in != group_in ||
-        w.wo_a.n_out != expect_out) {
-        if (error) {
-            *error = "attn_output_a 形状不符：n_in=" +
-                     std::to_string(w.wo_a.n_in) + " 期望 " +
-                     std::to_string(group_in) + "，n_out=" +
-                     std::to_string(w.wo_a.n_out) + " 期望 " +
-                     std::to_string(expect_out);
-        }
+    // 三段都抽在 attn_out_proj 里，与批量路径共用。
+    // DSV41_WO_SPLIT 的 wo_a/wo_b 分段计时用 t_start=_t_wo，
+    // 与拆分前的口径一致（wo_all 含 9b，wo_a = wo_all - wo_b）。
+    if (!attn_out_proj(w, p, ws->o.data(), ws, out, _t_wo, error)) {
         return false;
-    }
-
-    // 批量路径：8 组共用一次同步。
-    //
-    // 逐组调 gpu_matvec 会做 8 轮「H2D + GEMV + D2H + 同步」，
-    // 实测 wo 耗时是 wq_b 的 5.4 倍，而两者计算量相近，
-    // 差距几乎全在这 8 次串行往返上。
-    bool groups_done_on_gpu = false;
-    {
-        const int32_t ng = p.o_groups;
-        std::vector<const GpuTensor*> wp(static_cast<size_t>(ng), nullptr);
-        std::vector<const float*> xp(static_cast<size_t>(ng), nullptr);
-        std::vector<float*> yp(static_cast<size_t>(ng), nullptr);
-        bool all = (ng > 0 && ng <= 8);
-        for (int32_t g = 0; all && g < ng; ++g) {
-            if (w.wo_a_groups[g] == nullptr ||
-                !gpu_gemv_supported(w.wo_a_groups[g]->type_id)) {
-                all = false;
-                break;
-            }
-            wp[static_cast<size_t>(g)] = w.wo_a_groups[g];
-            xp[static_cast<size_t>(g)] =
-                ws->o.data() + static_cast<int64_t>(g) * group_in;
-            yp[static_cast<size_t>(g)] =
-                ws->o_cat.data() + static_cast<int64_t>(g) * group_out;
-        }
-        if (all) {
-            std::string gerr;
-            if (gpu_matvec_group(wp.data(), ng, xp.data(), yp.data(), &gerr)) {
-                groups_done_on_gpu = true;
-            } else {
-                // 批量失败就让下面的逐组路径接手，不报错
-                if (error) error->clear();
-            }
-        }
-    }
-
-    for (int32_t g = 0; g < p.o_groups && !groups_done_on_gpu; ++g) {
-        const float* gin = ws->o.data() +
-                           static_cast<int64_t>(g) * group_in;
-        float* gout = ws->o_group.data();
-
-        // GPU 优先：每组是一个独立的 4096->1024 量化矩阵。
-        //
-        // 这段 CPU 循环是剩余耗时的主要来源：每层 8192 次 dequant_row，
-        // 40 层累计 33.5 万次。走 GPU 后每组只发一次 GEMV。
-        if (g <= 7 && w.wo_a_groups[g] != nullptr &&
-            gpu_gemv_supported(w.wo_a_groups[g]->type_id)) {
-            if (gpu_matvec(*w.wo_a_groups[g], gin, gout, nullptr)) {
-                std::memcpy(
-                    ws->o_cat.data() + static_cast<int64_t>(g) * group_out,
-                    gout, static_cast<size_t>(group_out) * sizeof(float));
-                continue;
-            }
-        }
-
-        for (int32_t r = 0; r < group_out; ++r) {
-            const int64_t row = static_cast<int64_t>(g) * group_out + r;
-            if (row >= w.wo_a.n_out) {
-                if (error) *error = "attn_output_a 行数不足";
-                return false;
-            }
-            if (!dequant_row(w.wo_a, row, ws->row_buf.data())) {
-                if (error) *error = "attn_output_a 反量化失败";
-                return false;
-            }
-            float acc = 0.0f;
-            for (int32_t i = 0; i < group_in; ++i) {
-                acc += static_cast<float>(ws->row_buf[static_cast<size_t>(i)]) *
-                       static_cast<float>(gin[i]);
-            }
-            gout[r] = static_cast<float>(acc);
-        }
-        std::memcpy(ws->o_cat.data() + static_cast<int64_t>(g) * group_out,
-                    ws->o_group.data(),
-                    static_cast<size_t>(group_out) * sizeof(float));
-    }
-
-    // ---- 11. wo_b：8192 -> 5120 ----
-    //
-    // DSV41_WO_SPLIT=1 时把 wo_a / wo_b 分开计时（每 40 层打一行）。
-    // attn_wo 合计长期在 200 ms 量级，但 wo_a 的 8 组走批量 GPU、
-    // wo_b 是单个 8192x5120，两者必须分开才知道该改哪个。
-    static const bool kWoSplit = (std::getenv("DSV41_WO_SPLIT") != nullptr);
-    static double wo_a_acc = 0.0, wo_b_acc = 0.0;
-    static int wo_cnt = 0;
-    const auto _t_wob = std::chrono::steady_clock::now();
-
-    if (!matvec_quant(w.wo_b, ws->o_cat.data(), out, &ws->row_buf)) {
-        if (error) *error = "wo_b matvec 失败";
-        return false;
-    }
-
-    if (kWoSplit) {
-        const auto _t2 = std::chrono::steady_clock::now();
-        const double wo_b_ms =
-            std::chrono::duration<double, std::milli>(_t2 - _t_wob).count();
-        const double wo_all_ms =
-            std::chrono::duration<double, std::milli>(_t2 - _t_wo).count();
-        wo_a_acc += (wo_all_ms - wo_b_ms);
-        wo_b_acc += wo_b_ms;
-        if (++wo_cnt >= 40) {
-            std::fprintf(stderr,
-                         "[WO] 40 层: wo_a %.1f ms (%.3f/层)  wo_b %.1f ms (%.3f/层)\n",
-                         wo_a_acc, wo_a_acc / 40.0, wo_b_acc, wo_b_acc / 40.0);
-            wo_a_acc = wo_b_acc = 0.0;
-            wo_cnt = 0;
-        }
     }
 
     attn_add(&block_profile().attn_wo_ms, _t_wo);
@@ -1021,6 +1138,473 @@ bool attn_forward_token(const AttnWeights& w, const AttnParams& p,
     if (std::getenv("DSV41_ZERO_ATTN") != nullptr) {
         for (int32_t i = 0; i < dim; ++i) out[i] = 0.0f;
     }
+
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// 批量 prefill：n 个 token 的 attention 一次算完
+// ---------------------------------------------------------------------------
+
+void AttnBatchWorkspace::reserve(const AttnParams& p, int32_t dim, int32_t n,
+                                 int32_t max_compress) {
+    const size_t qs = static_cast<size_t>(n) * p.n_heads * p.head_dim;
+    if (q.size() < qs) {
+        q.assign(qs, 0.0f);
+        o.assign(qs, 0.0f);
+    }
+    const size_t kvs = static_cast<size_t>(n) * p.head_dim;
+    if (kv.size() < kvs) kv.assign(kvs, 0.0f);
+    const size_t cats = static_cast<size_t>(n) * p.o_groups * p.o_lora_rank;
+    if (o_cat.size() < cats) o_cat.assign(cats, 0.0f);
+
+    // kv 表：[滑窗快照 win 行][本批 n 行][压缩 latent 若干行]
+    const int32_t cmax = (max_compress > 0) ? max_compress : 1;
+    const size_t rows = static_cast<size_t>(p.window_size) + n + cmax;
+    if (kv_table.size() < rows * p.head_dim) {
+        kv_table.assign(rows * p.head_dim, 0.0f);
+    }
+    // 每行索引的上限：滑窗（window_size）+ 本批（n）+ 压缩（max_compress）
+    const int32_t stride = p.window_size + n + cmax + 1;
+    if (stride > idx_stride) idx_stride = stride;
+    const size_t need_idx = static_cast<size_t>(n) * idx_stride;
+    if (idx.size() < need_idx) idx.assign(need_idx, -1);
+    cidx_stride = cmax;
+    if (cidx.size() < static_cast<size_t>(n) * cidx_stride) {
+        cidx.assign(static_cast<size_t>(n) * cidx_stride, -1);
+    }
+    const size_t ns = static_cast<size_t>(n) * p.n_heads;
+    if (smax.size() < ns) {
+        smax.assign(ns, 0.0f);
+        ssum.assign(ns, 0.0f);
+    }
+    if (snap.size() < static_cast<size_t>(p.window_size)) {
+        snap.assign(static_cast<size_t>(p.window_size), -1);
+    }
+    if (clen.size() < static_cast<size_t>(n)) {
+        clen.assign(static_cast<size_t>(n), 0);
+        cwid.assign(static_cast<size_t>(n), 0);
+    }
+    row_buf.resize(static_cast<size_t>(dim));
+}
+
+bool attn_forward_batch(const AttnWeights& w, const AttnParams& p,
+                        const AttnBatchToken* toks, int32_t n, int64_t pos0,
+                        LayerKvCache* cache, const AttnBatchInputs& in,
+                        AttnBatchWorkspace* bs, std::string* error) {
+    if (!w.valid() || toks == nullptr || n <= 0 || cache == nullptr ||
+        bs == nullptr) {
+        if (error) *error = "attn_forward_batch 参数为空";
+        return false;
+    }
+    if (!cache->ready()) {
+        if (error) *error = "KV 缓存未初始化";
+        return false;
+    }
+    if (pos0 < 0) {
+        if (error) *error = "attn_forward_batch 位置为负";
+        return false;
+    }
+
+    const int32_t dim = 5120;   // hidden_size 固定（与 attn_forward_token 一致）
+    const int32_t hd = p.head_dim;
+    const int32_t nh = p.n_heads;
+    const int32_t qsr = nh * hd;
+    const int32_t win = p.window_size;
+    if (win <= 0 || hd % 32 != 0) {
+        if (error) *error = "attn_forward_batch 形状不支持";
+        return false;
+    }
+
+    // 本批最后一个 token 能看到的压缩位置数（组数）
+    const int32_t cplen_max =
+        (p.compress_ratio > 0)
+            ? static_cast<int32_t>((pos0 + n) / p.compress_ratio) : 0;
+    bs->reserve(p, dim, n, cplen_max);
+
+    const bool pre_ok =
+        (in.qr != nullptr && in.q != nullptr && in.kv != nullptr);
+    const bool no_rope = (std::getenv("DSV41_NO_ROPE") != nullptr);
+    const bool no_actq = (std::getenv("DSV41_NO_ACTQ") != nullptr);
+    const float rtheta =
+        (p.compress_ratio > 0) ? p.compress_rope_theta : p.rope_theta;
+
+    // ---- A/B：批量 vs 逐 token（DSV41_AB_ATTN=1，默认关）----
+    //
+    // 在同一层、同一批 token、**同一份缓存状态**上各算一遍：
+    //   参考 = 逐 token 调 attn_forward_token
+    //   被测 = 本函数的批量路径
+    // 参考路径会写 KV，所以先快照窗口字节，算完再恢复 —— 否则批量路径的
+    // 「快照」里会混进本批自己的 KV，可见集合就不是同一个了。
+    // 压缩缓存不必恢复：每个 token 只写自己那一组，重复写是同值的。
+    static const bool kAbAttn = std::getenv("DSV41_AB_ATTN") != nullptr;
+    static const int32_t kAbLayer = [] {
+        const char* v = std::getenv("DSV41_AB_ATTN_LAYER");
+        return (v != nullptr) ? std::atoi(v) : 0;
+    }();
+    std::vector<float> ab_ref;
+    std::vector<int32_t> ab_ref_cnt;
+    if (kAbAttn && (kAbLayer < 0 || p.layer_id == kAbLayer)) {
+        std::vector<uint8_t> win_snap;
+        if (!cache->save_window(&win_snap)) {
+            if (error) *error = "A/B 窗口快照失败";
+            return false;
+        }
+        ab_ref.assign(static_cast<size_t>(n) * dim, 0.0f);
+        ab_ref_cnt.assign(static_cast<size_t>(n), 0);
+        // ★ 压缩器的组内状态必须一起快照/恢复。
+        //
+        // compressor_step 在「组已填满」时会**就地**把 score_state 里的 gate
+        // 原值改写成 exp 值（softmax 的一步），所以同一个 token 再跑一遍拿到
+        // 的组内权重是上一次的残值 —— 实测同一组 latent 第二遍差 3.72e-1。
+        // 这是压缩器本身的既有写法（正常流程每组只消费一次，无害），
+        // 但对拍必须把状态摆回原样，否则比的不是同一件事。
+        std::vector<CompressWorkspace> comp_snap(static_cast<size_t>(n));
+        for (int32_t t = 0; t < n; ++t) {
+            if (toks[t].comp != nullptr &&
+                toks[t].comp->compress_ws != nullptr) {
+                comp_snap[static_cast<size_t>(t)] =
+                    *static_cast<CompressWorkspace*>(toks[t].comp->compress_ws);
+            }
+        }
+        for (int32_t t = 0; t < n; ++t) {
+            AttnParams pt = p;
+            if (pre_ok) {
+                pt.pre_qr = in.qr + static_cast<int64_t>(t) * p.q_lora_rank;
+                pt.pre_q = in.q + static_cast<int64_t>(t) * qsr;
+                pt.pre_kv = in.kv + static_cast<int64_t>(t) * hd;
+            } else {
+                pt.pre_qr = nullptr;
+                pt.pre_q = nullptr;
+                pt.pre_kv = nullptr;
+            }
+            std::string re;
+            float* ref_t = ab_ref.data() + static_cast<int64_t>(t) * dim;
+            if (!attn_forward_token(w, pt, toks[t].x, pos0 + t, cache,
+                                    toks[t].ws, ref_t, &re, toks[t].comp)) {
+                if (error) *error = "AB 参考路径失败: " + re;
+                return false;
+            }
+            // 参考路径把可见集合留在 ws->all_idx（kv 表行号），
+            // 只统计有效条数用于「集合规模」校验。
+            int32_t cnt = 0;
+            for (size_t i = 0; i < toks[t].ws->all_idx.size(); ++i) {
+                if (toks[t].ws->all_idx[i] >= 0) ++cnt;
+            }
+            ab_ref_cnt[static_cast<size_t>(t)] = cnt;
+        }
+        if (!cache->restore_window(win_snap)) {
+            if (error) *error = "A/B 窗口恢复失败";
+            return false;
+        }
+        // 把压缩器状态摆回参考计算之前的样子（见上面 comp_snap 的说明）
+        for (int32_t t = 0; t < n; ++t) {
+            if (toks[t].comp != nullptr &&
+                toks[t].comp->compress_ws != nullptr) {
+                *static_cast<CompressWorkspace*>(toks[t].comp->compress_ws) =
+                    comp_snap[static_cast<size_t>(t)];
+            }
+        }
+    }
+
+
+    // ---- 1. 逐 token：q / kv（含 RoPE、模拟量化）+ 压缩段 ----
+    //
+    // 这一段必须按 pos 升序逐 token 做：压缩器池化状态、index_k_table、
+    // 压缩缓存写入全是顺序语义（token t 的 latent 依赖同组内更早的 token）。
+    // 但它很便宜（每 token 两次 512 维 RoPE + 一次块量化），
+    // 真正贵的是后面的注意力核心与输出投影。
+    double ms_q = 0.0, ms_kv = 0.0, ms_rope = 0.0, ms_comp = 0.0;
+    std::vector<int32_t> ctmp;
+    for (int32_t t = 0; t < n; ++t) {
+        const int64_t pos = pos0 + t;
+        AttnWorkspace* tw = toks[t].ws;
+        if (toks[t].x == nullptr || toks[t].out == nullptr || tw == nullptr) {
+            if (error) *error = "attn_forward_batch token 上下文为空";
+            return false;
+        }
+        tw->reserve(p, dim);
+
+        float* qt = bs->q.data() + static_cast<int64_t>(t) * qsr;
+        float* kvt = bs->kv.data() + static_cast<int64_t>(t) * hd;
+
+        const auto _t1 = attn_ts();
+        if (pre_ok) {
+            std::memcpy(qt, in.q + static_cast<int64_t>(t) * qsr,
+                        static_cast<size_t>(qsr) * sizeof(float));
+            std::memcpy(tw->qr.data(),
+                        in.qr + static_cast<int64_t>(t) * p.q_lora_rank,
+                        static_cast<size_t>(p.q_lora_rank) * sizeof(float));
+            std::memcpy(kvt, in.kv + static_cast<int64_t>(t) * hd,
+                        static_cast<size_t>(hd) * sizeof(float));
+            ms_q += 0.0;
+        } else {
+            // 与逐 token 路径同构：wq_a -> q_norm -> wq_b / wkv -> kv_norm
+            if (!matvec_quant(w.wq_a, toks[t].x, tw->qr.data(), &tw->row_buf)) {
+                if (error) *error = "批量 wq_a matvec 失败";
+                return false;
+            }
+            rms_norm(tw->qr.data(), w.q_norm.data(), tw->qr.data(),
+                     p.q_lora_rank, p.norm_eps);
+            if (!matvec_quant(w.wq_b, tw->qr.data(), qt, &tw->row_buf)) {
+                if (error) *error = "批量 wq_b matvec 失败";
+                return false;
+            }
+            if (!matvec_quant(w.wkv, toks[t].x, kvt, &tw->row_buf)) {
+                if (error) *error = "批量 wkv matvec 失败";
+                return false;
+            }
+            rms_norm(kvt, w.kv_norm.data(), kvt, hd, p.norm_eps);
+            attn_add(&ms_q, _t1);
+        }
+
+        // RoPE：q 逐头（只作用尾部 rope_head_dim），kv 单头
+        const auto _t2 = attn_ts();
+        if (!no_rope) {
+            for (int32_t h = 0; h < nh; ++h) {
+                rope_tail(qt + static_cast<int64_t>(h) * hd, hd,
+                          p.rope_head_dim, pos, rtheta, false);
+            }
+            rope_tail(kvt, hd, p.rope_head_dim, pos, rtheta, false);
+        }
+
+        // kv 的模拟量化（官方 act_quant(..., inplace=True)，block 32）
+        if (!no_actq) act_quant_dequant_inplace(kvt, hd, 32, true);
+        attn_add(&ms_rope, _t2);
+
+        // 压缩段（compressor + indexer + 写压缩缓存）
+        const auto _t3 = attn_ts();
+        int64_t clen = 0;
+        int32_t cwid = 0;
+        if (p.compress_ratio > 0 && toks[t].comp != nullptr) {
+            if (!attn_compress_token(p, toks[t].x, pos, cache, tw,
+                                     toks[t].comp, &ctmp, &cwid, &clen,
+                                     error)) {
+                return false;
+            }
+        }
+        bs->clen[t] = static_cast<int32_t>(clen);
+        bs->cwid[t] = cwid;
+        if (cwid > 0) {
+            int32_t* crow =
+                bs->cidx.data() + static_cast<int64_t>(t) * bs->cidx_stride;
+            const int32_t cc = std::min(cwid, bs->cidx_stride);
+            for (int32_t i = 0; i < cc; ++i) crow[i] = ctmp[i];
+        }
+        attn_add(&ms_comp, _t3);
+        (void)ms_kv;
+    }
+    block_profile().attn_q_ms += ms_q;
+    block_profile().attn_rope_ms += ms_rope;
+    block_profile().attn_comp_ms += ms_comp;
+
+    // ---- 2. 滑窗快照 + 批量写 KV ----
+    const auto _t_write = attn_ts();
+    {
+        // 快照 = 本批写入之前的槽，整批只解一遍（原来每个 token 各解一遍
+        // 128 x 512 = 256 KB）。kv 表的行号就是槽号，与逐 token 路径一致。
+        float* base = bs->kv_table.data();
+        std::memset(base, 0, static_cast<size_t>(win) * hd * sizeof(float));
+        for (int32_t slot = 0; slot < win; ++slot) {
+            cache->read_window(slot, base + static_cast<int64_t>(slot) * hd);
+        }
+        // 快照的环序索引（最旧 -> 最新），未写过的槽是 -1。
+        // 与 csa2.cpp 的 window_topk_idxs（decode 分支）同构，只是 start_pos
+        // 取 pos0-1 —— 本批还没写，它才是「最后写过的位置」。
+        const int32_t oldest =
+            (pos0 > 0) ? static_cast<int32_t>((pos0 - 1) % win) + 1 : 0;
+        int32_t k = 0;
+        for (int32_t i = oldest; i < win; ++i) {
+            bs->snap[k++] = (pos0 > 0 && i <= pos0 - 1) ? i : -1;
+        }
+        for (int32_t i = 0; i < oldest; ++i) {
+            bs->snap[k++] = (pos0 > 0 && i <= pos0 - 1) ? i : -1;
+        }
+        // 批量写 KV：一遍 n 个位置；同时把本批 KV 追加成 kv 表第 win..win+n-1 行
+        //
+        // ★ 必须把写下去的行**读回来**再用，不能直接用 bs->kv 里的 fp32：
+        //   缓存按 dtype（本机 I8）编码，逐 token 路径读到的永远是「量化→反量化」
+        //   之后的值。直接用 fp32 会让每层差 1e-2 量级（实测 layer0 4.5e-2），
+        //   而且 40 层会逐层放大。
+        for (int32_t t = 0; t < n; ++t) {
+            const float* kvt = bs->kv.data() + static_cast<int64_t>(t) * hd;
+            const int64_t pos = pos0 + t;
+            if (!cache->write_window(pos, kvt)) {
+                if (error) *error = "批量 write_window 失败";
+                return false;
+            }
+            float* dst =
+                bs->kv_table.data() + static_cast<int64_t>(win + t) * hd;
+            if (!cache->read_window(static_cast<int32_t>(pos % win), dst)) {
+                if (error) *error = "批量 read_window 失败";
+                return false;
+            }
+        }
+    }
+    attn_add(&block_profile().attn_write_ms, _t_write);
+
+
+    // ---- 3. 压缩 latent 读一遍（原来每个 token 各读一遍）----
+    const auto _t_c2 = attn_ts();
+    int32_t n_read = 0;
+    if (cplen_max > 0) {
+        float* cbase =
+            bs->kv_table.data() + static_cast<int64_t>(win + n) * hd;
+        for (int32_t g = 0; g < cplen_max; ++g) {
+            if (!cache->read_compress(g, cbase + static_cast<int64_t>(g) * hd)) {
+                break;   // 后续组也没写过（与逐 token 路径的 break 一致）
+            }
+            ++n_read;
+        }
+    }
+    attn_add(&block_profile().attn_comp_ms, _t_c2);
+
+
+    // ---- 4. 构造每 token 的可见集合：滑窗快照 + 本批因果 + 压缩 ----
+    //
+    // 顺序（旧 -> 新）与逐 token 路径完全相同，这是逐位等价的前提。
+    const int32_t total_kv = win + n + n_read;
+    const int32_t base_c = win + n;   // 压缩 latent 在 kv 表里的起始行
+    int32_t width_max = 0;
+    for (int32_t t = 0; t < n; ++t) {
+        int32_t* row =
+            bs->idx.data() + static_cast<int64_t>(t) * bs->idx_stride;
+        int32_t wr = 0;
+        // a) 滑窗快照：丢掉最旧的 t+1 个位置（它们已滑出本 token 的窗口）
+        for (int32_t i = 0; i < win; ++i) {
+            row[wr++] = (i < t + 1) ? -1 : bs->snap[i];
+        }
+        // b) 本批 0..t —— 这就是因果掩码
+        for (int32_t s = 0; s <= t; ++s) row[wr++] = win + s;
+        // c) 压缩位置
+        const int32_t clen = bs->clen[t];
+        if (clen > 0) {
+            const int32_t taken = (n_read < clen) ? n_read : clen;
+            const int32_t cwid = bs->cwid[t];
+            if (cwid > 0) {
+                const int32_t* crow = bs->cidx.data() +
+                                      static_cast<int64_t>(t) * bs->cidx_stride;
+                for (int32_t i = 0; i < cwid; ++i) {
+                    const int32_t ci = crow[i];
+                    row[wr++] = (ci < 0 || ci >= taken) ? -1 : (base_c + ci);
+                }
+            } else if (taken > 0) {
+                // 没有 indexer 结果：全部压缩位置都参与
+                // （官方无 indexer 时 compress_idxs = arange(compress_len)）
+                for (int32_t g = 0; g < taken; ++g) row[wr++] = base_c + g;
+            }
+        }
+        // 行尾补 -1（sparse_attn_batch 按固定 stride 扫）
+        for (int32_t i = wr; i < bs->idx_stride; ++i) row[i] = -1;
+        if (wr > width_max) width_max = wr;
+    }
+
+
+    // ---- 5. 块注意力：n 个 query x 因果掩码，一趟遍历 kv 表 ----
+    const auto _t_core = attn_ts();
+    {
+        const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        sparse_attn_batch(bs->q.data(), bs->kv_table.data(),
+                          w.attn_sink.data(), bs->idx.data(), bs->idx_stride,
+                          n, total_kv, nh, hd, width_max, softmax_scale,
+                          bs->o.data(), bs->smax.data(), bs->ssum.data());
+    }
+    attn_add(&block_profile().attn_core_ms, _t_core);
+
+    // A/B 用：核心输出的快照（后面会被逆 RoPE 与模拟量化改写）
+    std::vector<float> ab_batch_o;
+    if (!ab_ref.empty()) {
+        ab_batch_o.assign(bs->o.begin(),
+                          bs->o.begin() + static_cast<int64_t>(n) * qsr);
+    }
+
+
+    // ---- 6. 逆 RoPE（逐 token：角度依赖 pos）----
+    const auto _t_rope2 = attn_ts();
+    if (!no_rope && std::getenv("DSV41_NO_INV_ROPE") == nullptr) {
+        for (int32_t t = 0; t < n; ++t) {
+            float* ot = bs->o.data() + static_cast<int64_t>(t) * qsr;
+            for (int32_t h = 0; h < nh; ++h) {
+                rope_tail(ot + static_cast<int64_t>(h) * hd, hd,
+                          p.rope_head_dim, pos0 + t, rtheta, true);
+            }
+        }
+    }
+    attn_add(&block_profile().attn_rope_ms, _t_rope2);
+
+
+    // ---- 7. 输出投影：act_quant(o) -> wo_a（8 组）-> wo_b ----
+    //
+    // wo_a / wo_b 的权重对 n 个 token 是同一份，这里逐 token 调用；
+    // 权重流量已经是「一次读、n 次用」的量级（GPU 常驻 + 8 组一次同步）。
+    const auto _t_wo = attn_ts();
+    for (int32_t t = 0; t < n; ++t) {
+        float* ot = bs->o.data() + static_cast<int64_t>(t) * qsr;
+        if (!attn_out_proj(w, p, ot, toks[t].ws, toks[t].out, _t_wo, error)) {
+            return false;
+        }
+    }
+    attn_add(&block_profile().attn_wo_ms, _t_wo);
+
+
+    // A/B：DSV41_ZERO_ATTN=1（与逐 token 路径一致）
+    if (std::getenv("DSV41_ZERO_ATTN") != nullptr) {
+        for (int32_t t = 0; t < n; ++t) {
+            for (int32_t i = 0; i < dim; ++i) toks[t].out[i] = 0.0f;
+        }
+    }
+
+    // ---- A/B 结果：批量 vs 逐 token 的最大绝对差 ----
+    if (!ab_ref.empty()) {
+        double worst = 0.0;
+        double refmax = 0.0;
+        int32_t wt = -1, wi = -1;
+        for (int32_t t = 0; t < n; ++t) {
+            const float* got = toks[t].out;
+            const float* ref = ab_ref.data() + static_cast<int64_t>(t) * dim;
+            for (int32_t i = 0; i < dim; ++i) {
+                const double d = std::fabs(static_cast<double>(got[i]) -
+                                           static_cast<double>(ref[i]));
+                if (d > worst) {
+                    worst = d;
+                    wt = t;
+                    wi = i;
+                }
+                const double r = std::fabs(static_cast<double>(ref[i]));
+                if (r > refmax) refmax = r;
+            }
+        }
+        std::fprintf(stderr,
+                     "[AB-A] layer=%d ratio=%d n=%d pos0=%lld "
+                     "批量 vs 逐token 最大差 %.4e (tok=%d idx=%d) "
+                     "参考绝对值最大 %.4f\n",
+                     p.layer_id, p.compress_ratio, n, (long long)pos0, worst,
+                     wt, wi, refmax);
+        // 可见条目数（滑窗 + 本批 + 压缩）应当逐 token 相等
+        int32_t cnt_bad = 0;
+        for (int32_t t = 0; t < n; ++t) {
+            const int32_t* row =
+                bs->idx.data() + static_cast<int64_t>(t) * bs->idx_stride;
+            int32_t cnt = 0;
+            for (int32_t i = 0; i < bs->idx_stride; ++i) {
+                if (row[i] >= 0) ++cnt;
+            }
+            if (cnt != ab_ref_cnt[static_cast<size_t>(t)]) {
+                if (cnt_bad < 4) {
+                    std::fprintf(stderr,
+                                 "[AB-A]   tok=%d 可见条目数 批量=%d 逐token=%d\n",
+                                 t, cnt, ab_ref_cnt[static_cast<size_t>(t)]);
+                }
+                ++cnt_bad;
+            }
+        }
+        if (cnt_bad > 0) {
+            std::fprintf(stderr, "[AB-A]   可见条目数不一致的 token 数 %d/%d\n",
+                         cnt_bad, n);
+        }
+        std::fflush(stderr);
+    }
+
 
     return true;
 }

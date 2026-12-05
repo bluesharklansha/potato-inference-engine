@@ -274,6 +274,19 @@ bool LayerKvCache::read_window(int32_t slot, float* out) const {
     return decode(src, head_dim_, dtype_, out);
 }
 
+bool LayerKvCache::save_window(std::vector<uint8_t>* dst) const {
+    if (!ready() || dst == nullptr) return false;
+    dst->assign(window_.begin(), window_.end());
+    return true;
+}
+
+bool LayerKvCache::restore_window(const std::vector<uint8_t>& src) {
+    if (!ready()) return false;
+    if (src.size() != window_.size()) return false;
+    std::memcpy(window_.data(), src.data(), window_.size());
+    return true;
+}
+
 bool LayerKvCache::const_cast_write_compress(int64_t group,
                                             const float* latent) const {
     // 转发用的入口：const 指针不能让调用方改，但写入本身是写源层。

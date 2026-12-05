@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 // transformer.hpp —— 完整前向：embed -> 40 层 Block -> head -> token
 //
 // 严格对齐官方 model.py 的 Transformer.forward（行 1245-1277）：
@@ -388,6 +388,12 @@ private:
 
     std::vector<BlockParams> block_params_;
     std::vector<BlockWorkspace> block_workspaces_;
+
+    /// 批量 prefill 的 attention 工作区（DSV41_ATTN_BATCH=1 时才用）。
+    ///
+    /// 跨层复用以避免每层重新分配 n×32768 的 q/o 缓冲；
+    /// 逐 token 路径完全不碰它。
+    AttnBatchWorkspace attn_batch_ws_;
 
     // ---- Engram ----
     //

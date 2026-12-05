@@ -1151,6 +1151,10 @@ bool Transformer::forward_prefill_batch(const int32_t* tokens, int32_t n,
     // ---- 2. 逐层：pre_moe(逐token) -> moe_batch(一批) -> post_moe(逐token) ----
     for (int32_t l = 0; l < p_.n_layers; ++l) {
         const auto t_layer = std::chrono::steady_clock::now();
+        // 逐层 attention 分段计时的起点（DSV41_PF_ATTN_PROF=1 时才用）。
+        // STAGE_PROF 只在 forward_token 里打印，批量 prefill 没有等价输出，
+        // 而「attention 的 8 个段各占多少」是 S3 批量化必须先知道的事。
+        const BlockProfile _pf_bp0 = block_profile();
         if (kPfTrace) {
             std::fprintf(stderr, "[PF] layer %2d 前半开始\n", l);
             std::fflush(stderr);
@@ -1365,6 +1369,23 @@ bool Transformer::forward_prefill_batch(const int32_t* tokens, int32_t n,
         batch_ws.heat = &heat_;
         if (resident_.ready()) batch_ws.resident_pool = &resident_;
 
+        // ---- S3：attention 批量化（DSV41_ATTN_BATCH=1 才走，默认关）----
+        //
+        // 三段式，与 S1/S2 同构：
+        //   A) 逐 token：attention 的输入 = rms_norm(hc_pre(stream, premix))
+        //   B) 一批：attn_forward_batch 一次算 n 个 token（批量 KV 写入 +
+        //      因果分块注意力 + 输出投影）
+        //   C) 逐 token：hc_post(attn) + FFN 前半
+        static const bool kAttnBatch = [] {
+            const char* v = std::getenv("DSV41_ATTN_BATCH");
+            return v != nullptr && v[0] != '0' && v[0] != 0;
+        }();
+
+        // 逐 token 的 attention 上下文（批量路径要用，逐 token 路径只是顺带填）
+        std::vector<AttnBatchToken> ab_tok(static_cast<size_t>(n));
+        std::vector<AttnCompressState> ab_cst(static_cast<size_t>(n));
+
+        // ---- A) 逐 token：engram + attention 输入 ----
         for (int32_t t = 0; t < n; ++t) {
             const int64_t pos = pos0 + t;
             auto& s = st[static_cast<size_t>(t)];
@@ -1415,38 +1436,125 @@ bool Transformer::forward_prefill_batch(const int32_t* tokens, int32_t n,
             w.ffn_ws.heat = &heat_;
             if (resident_.ready()) w.ffn_ws.resident_pool = &resident_;
             w.ffn_ws.last_layer = l;
-            // S1：挂上本 token 那一段预投影（未启用则 nullptr，走原路径）
-            if (s1_ready) {
-                bp.attn.pre_qr =
-                    h_qr.data() + static_cast<int64_t>(t) * s1_nra;
-                bp.attn.pre_q = h_q.data() + static_cast<int64_t>(t) * s1_nrb;
-                bp.attn.pre_kv =
-                    h_kv.data() + static_cast<int64_t>(t) * s1_nrk;
-            } else {
-                bp.attn.pre_qr = nullptr;
-                bp.attn.pre_q = nullptr;
-                bp.attn.pre_kv = nullptr;
-            }
             if (kPfTrace) {
                 std::fprintf(stderr, "[PF] layer %2d pre tok %d begin\n", l, t);
                 std::fflush(stderr);
             }
-            if (!block_forward_pre_moe(lw, bp, s.data(),
-                                       pm[static_cast<size_t>(t)].data(),
-                                       pmn[static_cast<size_t>(t)].data(), pos,
-                                       &caches_[static_cast<size_t>(l)], &w,
+            // attention 的输入：residual / mhc mixes / hc_pre / attn_norm
+            if (!block_forward_attn_in(lw, bp, s.data(),
+                                       pm[static_cast<size_t>(t)].data(), &w,
                                        &sub)) {
-                if (error) *error = "prefill layer " + std::to_string(l) + " pre: " + sub;
+                if (error) {
+                    *error = "prefill layer " + std::to_string(l) +
+                             " attn_in: " + sub;
+                }
                 return false;
             }
             if (kPfTrace) {
                 std::fprintf(stderr, "[PF] layer %2d pre tok %d end\n", l, t);
                 std::fflush(stderr);
             }
+            ab_tok[static_cast<size_t>(t)].x = w.norm_out.data();
+            ab_tok[static_cast<size_t>(t)].out = w.sub_out.data();
+            ab_tok[static_cast<size_t>(t)].ws = &w.attn_ws;
+            make_attn_compress_state(lw, bp, &w, &ab_cst[static_cast<size_t>(t)]);
+            ab_tok[static_cast<size_t>(t)].comp =
+                (bp.attn.compress_ratio > 0)
+                    ? &ab_cst[static_cast<size_t>(t)] : nullptr;
+        }
+
+        // ---- B) attention：批量（S3）或逐 token（默认）----
+        std::string asub;
+        if (kAttnBatch) {
+            AttnBatchInputs bin;
+            if (s1_ready) {
+                bin.qr = h_qr.data();
+                bin.q = h_q.data();
+                bin.kv = h_kv.data();
+            }
+            // 预投影改由 bin 传，AttnParams 里的三个指针必须清空
+            bp.attn.pre_qr = nullptr;
+            bp.attn.pre_q = nullptr;
+            bp.attn.pre_kv = nullptr;
+            const auto _ta = std::chrono::steady_clock::now();
+            const bool ok = attn_forward_batch(
+                lw.attn, bp.attn, ab_tok.data(), n, pos0,
+                &caches_[static_cast<size_t>(l)], bin, &attn_batch_ws_, &asub);
+            block_profile().attn_ms +=
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - _ta).count();
+            if (!ok) {
+                if (error) {
+                    *error = "prefill layer " + std::to_string(l) +
+                             " attn_batch: " + asub;
+                }
+                return false;
+            }
+            // 本层产出的 topk 供后续层复用（per-token 语义不变）
+            for (int32_t t = 0; t < n; ++t) {
+                auto& cst = ab_cst[static_cast<size_t>(t)];
+                if (cst.out_topk_width > 0) {
+                    auto& w = bws[static_cast<size_t>(t)];
+                    w.shared_topk = cst.out_topk;
+                    w.shared_topk_width = cst.out_topk_width;
+                }
+            }
+        } else {
+            for (int32_t t = 0; t < n; ++t) {
+                auto& w = bws[static_cast<size_t>(t)];
+                // S1：挂上本 token 那一段预投影（未启用则 nullptr，走原路径）
+                if (s1_ready) {
+                    bp.attn.pre_qr =
+                        h_qr.data() + static_cast<int64_t>(t) * s1_nra;
+                    bp.attn.pre_q =
+                        h_q.data() + static_cast<int64_t>(t) * s1_nrb;
+                    bp.attn.pre_kv =
+                        h_kv.data() + static_cast<int64_t>(t) * s1_nrk;
+                } else {
+                    bp.attn.pre_qr = nullptr;
+                    bp.attn.pre_q = nullptr;
+                    bp.attn.pre_kv = nullptr;
+                }
+                auto* cst = ab_tok[static_cast<size_t>(t)].comp;
+                const auto _ta = std::chrono::steady_clock::now();
+                const bool ok = attn_forward_token(
+                    lw.attn, bp.attn, w.norm_out.data(), pos0 + t,
+                    &caches_[static_cast<size_t>(l)], &w.attn_ws,
+                    w.sub_out.data(), &asub, cst);
+                block_profile().attn_ms +=
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - _ta).count();
+                if (!ok) {
+                    if (error) {
+                        *error = "prefill layer " + std::to_string(l) +
+                                 " attn tok " + std::to_string(t) + ": " + asub;
+                    }
+                    return false;
+                }
+                if (cst != nullptr && cst->out_topk_width > 0) {
+                    w.shared_topk = cst->out_topk;
+                    w.shared_topk_width = cst->out_topk_width;
+                }
+            }
+        }
+
+        // ---- C) 逐 token：hc_post(attn) + FFN 前半 -> MoE 输入 ----
+        for (int32_t t = 0; t < n; ++t) {
+            auto& s = st[static_cast<size_t>(t)];
+            std::string sub;
+            auto& w = bws[static_cast<size_t>(t)];
+            if (!block_forward_attn_out(lw, bp, s.data(), &w, &sub)) {
+                if (error) {
+                    *error = "prefill layer " + std::to_string(l) +
+                             " attn_out: " + sub;
+                }
+                return false;
+            }
             std::memcpy(moe_in[static_cast<size_t>(t)].data(),
                         w.norm_out.data(),
                         static_cast<size_t>(dim) * sizeof(float));
         }
+
 
         // ---- MoE：默认逐 token；DSV41_ENABLE_S2=1 才走专家并集 ----
         if (kPfTrace) {
@@ -1701,6 +1809,32 @@ bool Transformer::forward_prefill_batch(const int32_t* tokens, int32_t n,
             std::memcpy(pm[static_cast<size_t>(t)].data(),
                         pmn[static_cast<size_t>(t)].data(),
                         static_cast<size_t>(hc) * sizeof(float));
+        }
+        // 逐层 attention 分段（DSV41_PF_ATTN_PROF=1）
+        //
+        // 与 forward_token 的 [STAGE] 同构，只是粒度是「一层 × 一批 n 个 token」。
+        // 用来回答「批量 attention 该先批哪一段」——不看数字就动手只能猜。
+        static const bool kAttnProf =
+            std::getenv("DSV41_PF_ATTN_PROF") != nullptr;
+        if (kAttnProf) {
+            const BlockProfile& a2 = block_profile();
+            auto d2 = [&](double BlockProfile::*f) { return a2.*f - _pf_bp0.*f; };
+            const double lms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_layer).count();
+            std::fprintf(stderr,
+                         "[AFP] L%02d 层 %8.1f ms  n=%d | attn %8.1f "
+                         "(qr %.1f q %.1f kv %.1f rope %.1f wr %.1f "
+                         "comp %.1f core %.1f wo %.1f)\n",
+                         l, lms, n, d2(&BlockProfile::attn_ms),
+                         d2(&BlockProfile::attn_qr_ms),
+                         d2(&BlockProfile::attn_q_ms),
+                         d2(&BlockProfile::attn_kv_ms),
+                         d2(&BlockProfile::attn_rope_ms),
+                         d2(&BlockProfile::attn_write_ms),
+                         d2(&BlockProfile::attn_comp_ms),
+                         d2(&BlockProfile::attn_core_ms),
+                         d2(&BlockProfile::attn_wo_ms));
+            std::fflush(stderr);
         }
         if (kPfTrace) {
             const double ms = std::chrono::duration<double, std::milli>(

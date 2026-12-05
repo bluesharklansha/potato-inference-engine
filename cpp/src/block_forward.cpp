@@ -170,12 +170,33 @@ void BlockWorkspace::reserve(const BlockParams& p, int64_t max_positions) {
     index_ws.reserve(cp, mp);
 }
 
-bool block_forward_pre_moe(const BlockWeights& w, const BlockParams& p,
-                         float* stream, const float* pre_mix,
-                         float* pre_mix_out, int64_t pos, LayerKvCache* cache,
-                         BlockWorkspace* ws, std::string* error) {
-    if (!w.valid() || !stream || !pre_mix || !pre_mix_out || !ws) {
-        if (error) *error = "block_forward_token 参数为空";
+void make_attn_compress_state(const BlockWeights& w, const BlockParams& p,
+                              BlockWorkspace* ws, AttnCompressState* cst) {
+    if (ws == nullptr || cst == nullptr || p.attn.compress_ratio <= 0) return;
+    cst->compress_weights = w.has_compressor ? &w.compress : nullptr;
+    cst->compress_ws = &ws->compress_ws;
+    cst->index_ws = &ws->index_ws;
+    cst->index_k_table = ws->index_k_table.data();
+    cst->index_k_positions = ws->index_k_positions;
+    cst->index_head_dim = ws->index_head_dim;
+    cst->is_kv_source = w.has_compressor;
+    cst->is_index_source = w.has_indexer;
+    // 读层把指针换成 owner 层的表（由 transformer 传入）
+    if (p.attn.index_source_table != nullptr) {
+        cst->index_k_table = p.attn.index_source_table;
+    }
+    // 上层发布的 topk（非 index_source 层复用）
+    if (ws->shared_topk_width > 0) {
+        cst->shared_topk = &ws->shared_topk;
+        cst->shared_topk_width = ws->shared_topk_width;
+    }
+}
+
+bool block_forward_attn_in(const BlockWeights& w, const BlockParams& p,
+                           float* stream, const float* pre_mix,
+                           BlockWorkspace* ws, std::string* error) {
+    if (!w.valid() || !stream || !pre_mix || !ws) {
+        if (error) *error = "block_forward_attn_in 参数为空";
         return false;
     }
 
@@ -262,56 +283,29 @@ bool block_forward_pre_moe(const BlockWeights& w, const BlockParams& p,
              p.norm_eps);
       block_profile().norm_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _t).count(); }
 
-    // x = attn(x, pos)
-    //
-    // 只有 ratio > 0 且本层实际有压缩权重时才传压缩状态。
-    AttnCompressState cst;
-    AttnCompressState* cptr = nullptr;
-    // 所有 ratio > 0 的层都要传 cst。
-    //
-    // 原来还要求 w.has_compressor，但那是只有 own_k 层（2/8/14/20）才有的。
-    // 读层 24/28/32/36 因此整块跳过，indexer 从不运行 ——
-    // 而官方是每层都跑 indexer，只是读层复用 owner 层的 index_k_table。
-    // 见参照引擎 docs/1017-changes.md（source_layer_of 静态映射）。
-    if (p.attn.compress_ratio > 0) {
-        cst.compress_weights = w.has_compressor ? &w.compress : nullptr;
-        cst.compress_ws = &ws->compress_ws;
-        cst.index_ws = &ws->index_ws;
-        cst.index_k_table = ws->index_k_table.data();
-        cst.index_k_positions = ws->index_k_positions;
-        cst.index_head_dim = ws->index_head_dim;
-        cst.is_kv_source = w.has_compressor;
-        cst.is_index_source = w.has_indexer;
-        // 读层把指针换成 owner 层的表（由 transformer 传入）
-        if (p.attn.index_source_table != nullptr) {
-            cst.index_k_table = p.attn.index_source_table;
-        }
-        if (ws->shared_topk_width > 0) {
-            cst.shared_topk = &ws->shared_topk;
-            cst.shared_topk_width = ws->shared_topk_width;
-        }
-        cptr = &cst;
+    // 到这里 ws->norm_out 就是 attention 的输入（长度 dim）。
+    return true;
+}
+
+bool block_forward_attn_out(const BlockWeights& w, const BlockParams& p,
+                            float* stream, BlockWorkspace* ws,
+                            std::string* error) {
+    if (!w.valid() || !stream || !ws) {
+        if (error) *error = "block_forward_attn_out 参数为空";
+        return false;
     }
 
-    {
-        bool attn_ok = false;
-        auto _t = std::chrono::steady_clock::now();
-        attn_ok = attn_forward_token(w.attn, p.attn, ws->norm_out.data(), pos,
-                                     cache, &ws->attn_ws, ws->sub_out.data(),
-                                     error, cptr);
-        block_profile().attn_ms +=
-            std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - _t).count();
-        if (!attn_ok) return false;
-    }
+    const int32_t hc = p.hc_mult;
+    const int32_t dim = p.dim;
+    const size_t hcdim = static_cast<size_t>(hc) * dim;
 
-    // 本层产出的 topk 供后续层复用（layer_pipeline 的 SharedAttnState 语义）
-    if (cptr && cptr->out_topk_width > 0) {
-        ws->shared_topk = cptr->out_topk;
-        ws->shared_topk_width = cptr->out_topk_width;
-    }
+    MhcConfig mcfg;
+    mcfg.hc_mult = hc;
+    mcfg.sinkhorn_iters = p.sinkhorn_iters;
+    mcfg.eps = p.hc_eps;
+    mcfg.norm_eps = p.norm_eps;
 
-    // x = hc_post(x, residual, attn_post, attn_comb)
+    // x = hc_post(x, residual, attn_post, attn_comb)   —— 消费 ws->sub_out
     { auto _t = std::chrono::steady_clock::now();
     hc_post(ws->sub_out.data(), ws->residual.data(), hc, dim,
             ws->attn_coeffs.post.data(), ws->attn_coeffs.comb.data(),
@@ -346,9 +340,52 @@ bool block_forward_pre_moe(const BlockWeights& w, const BlockParams& p,
              p.norm_eps);
       block_profile().norm_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _t).count(); }
 
-    // ---- pre_moe 到 ffn_norm 为止；MoE 留给批量路径 ----
+    // ---- 到 ffn_norm 为止；MoE 留给批量路径 ----
     return true;
 }
+
+bool block_forward_pre_moe(const BlockWeights& w, const BlockParams& p,
+                         float* stream, const float* pre_mix,
+                         float* pre_mix_out, int64_t pos, LayerKvCache* cache,
+                         BlockWorkspace* ws, std::string* error) {
+    (void)pre_mix_out;
+    // 前半：到 attn_norm 为止（ws->norm_out 即 attention 输入）
+    if (!block_forward_attn_in(w, p, stream, pre_mix, ws, error)) return false;
+
+    // 只有 ratio > 0 的层才需要压缩状态。
+    //
+    // 所有 ratio > 0 的层都要传 cst。
+    //
+    // 原来还要求 w.has_compressor，但那是只有 own_k 层（2/8/14/20）才有的。
+    // 读层 24/28/32/36 因此整块跳过，indexer 从不运行 ——
+    // 而官方是每层都跑 indexer，只是读层复用 owner 层的 index_k_table。
+    // 见参照引擎 docs/1017-changes.md（source_layer_of 静态映射）。
+    AttnCompressState cst;
+    make_attn_compress_state(w, p, ws, &cst);
+    AttnCompressState* cptr = (p.attn.compress_ratio > 0) ? &cst : nullptr;
+
+    {
+        bool attn_ok = false;
+        auto _t = std::chrono::steady_clock::now();
+        attn_ok = attn_forward_token(w.attn, p.attn, ws->norm_out.data(), pos,
+                                     cache, &ws->attn_ws, ws->sub_out.data(),
+                                     error, cptr);
+        block_profile().attn_ms +=
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - _t).count();
+        if (!attn_ok) return false;
+    }
+
+    // 本层产出的 topk 供后续层复用（layer_pipeline 的 SharedAttnState 语义）
+    if (cptr && cptr->out_topk_width > 0) {
+        ws->shared_topk = cptr->out_topk;
+        ws->shared_topk_width = cptr->out_topk_width;
+    }
+
+    // 后半：hc_post(attn) + FFN 前半（到 ffn_norm 为止）
+    return block_forward_attn_out(w, p, stream, ws, error);
+}
+
 
 bool block_forward_post_moe(const BlockWeights& w, const BlockParams& p,
                          float* stream, const float* pre_mix,

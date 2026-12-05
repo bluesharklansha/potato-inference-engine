@@ -1029,6 +1029,7 @@ bool moe_forward_batch(const MoeWeights& w, const MoeParams& p,
     static const bool kTrace = std::getenv("DSV41_PF_TRACE") != nullptr;
     static const bool kMicro = std::getenv("DSV41_UNION_MICRO") != nullptr;
     static const bool kMicroAll = std::getenv("DSV41_UNION_MICRO_ALL") != nullptr;
+    static const bool kAbOrder = std::getenv("DSV41_AB_ORDER") != nullptr;
     // 精确累加结果，供「下载之后」的比较使用
     static std::vector<float> g_acc_sum;
     if (kEnableS2 && kTrace) {
@@ -1503,48 +1504,64 @@ bool moe_forward_batch(const MoeWeights& w, const MoeParams& p,
     // 累加进 out_all 用的是 axpy（+=），所以必须排在步骤 5 的**覆盖式**
     // cudaMemcpyAsync 之后，否则会被冲掉（原来就是这个 bug）。
     if (kEnableS2 && n_cpu_tasks > 0) {
-        MoeWorkspace cpu_ws;
-        cpu_ws.reserve(p);
-        // 关键：CPU lane 必须**只**用 CPU。
-        // 否则 expert_forward 会走 gpu_swiglu_ffn → matvec_stream()，
-        // 与主线程共用同一条流和同一个常驻池，产生竞态（结果不可复现）。
-        cpu_ws.force_cpu = true;
-        std::vector<float> buf(static_cast<size_t>(dim), 0.0f);
-        std::vector<std::thread> cpu_ths;
-        cpu_ths.reserve(static_cast<size_t>(n_cpu_tasks));
+        // **每个 CPU 任务一套 workspace**。
+        //
+        // 原来所有 CPU 线程共用一个 cpu_ws（down_out / row_buf /
+        // stream_scratch 都在里面）。任务数=1 时看不出来；一旦给 2 个任务
+        // （真 3/4 lane），两个线程并发写同一块缓冲 —— 实测直接挂死：
+        // 40 层 0 层完成、GPU 利用率 2%、温度 33°C。
+        struct CpuLane {
+            MoeWorkspace ws;
+            std::vector<float> buf;
+        };
+        std::vector<CpuLane> lanes_cpu(static_cast<size_t>(n_cpu_tasks));
+        for (auto& lc : lanes_cpu) {
+            lc.ws.reserve(p);
+            // CPU lane 必须**只**用 CPU：否则 expert_forward 会走
+            // gpu_swiglu_ffn → matvec_stream()，与主线程共用同一条流和
+            // 同一个常驻池，产生竞态（结果不可复现）。
+            lc.ws.force_cpu = true;
+            lc.buf.assign(static_cast<size_t>(dim), 0.0f);
+        }
+        // 串行执行 CPU 任务。
+        //
+        // 试过每个任务一个线程并发（真 2 条 CPU lane）：实测直接挂死
+        // ——40 层 0 层完成、GPU 利用率 2%、温度 33°C，日志停在第 2 个任务。
+        // par_matvec 内部用的是 thread_local 缓冲、没有共享池，所以不是它的锁；
+        // 但两个任务并发时每个内部再开 8 线程（2 x 8 x 2 张量），这个环境下
+        // 就是不回来。改成串行：每个任务内部仍是 8 线程，CPU 照样吃满，
+        // 而且彻底消除 workspace 竞争。
         std::atomic<int32_t> cpu_fail{0};
         for (int32_t ci = n_gpu_tasks; ci < plan.n_tasks(); ++ci) {
-            cpu_ths.emplace_back([&, ci]() {
-                const UnionTask& task =
-                    plan.tasks[static_cast<size_t>(order[static_cast<size_t>(ci)])];
-                if (cpu_fail.load() != 0) return;
-                if (kTrace) {
-                    std::fprintf(stderr,
-                                 "[PF] cpu task %d expert=%d n_tok=%d\n", ci,
-                                 task.expert, task.n_tokens());
-                    std::fflush(stderr);
-                }
-                ExpertWeights ew;
-                std::string e1;
-                if (!slice_expert(w, task.expert, &ew, &e1)) {
+            const int32_t slot = ci - n_gpu_tasks;
+            CpuLane& lc = lanes_cpu[static_cast<size_t>(slot)];
+            const UnionTask& task =
+                plan.tasks[static_cast<size_t>(order[static_cast<size_t>(ci)])];
+            if (cpu_fail.load() != 0) break;
+            if (kTrace) {
+                std::fprintf(stderr, "[PF] cpu task %d expert=%d n_tok=%d\n", ci,
+                             task.expert, task.n_tokens());
+                std::fflush(stderr);
+            }
+            ExpertWeights ew;
+            std::string e1;
+            if (!slice_expert(w, task.expert, &ew, &e1)) {
+                ++cpu_fail;
+                break;
+            }
+            for (int32_t m = 0; m < task.n_tokens(); ++m) {
+                const int32_t tk = task.tokens[static_cast<size_t>(m)];
+                const float* xt = x_all + static_cast<int64_t>(tk) * x_stride;
+                std::string e2;
+                if (!expert_forward(ew, p, xt, &lc.ws, lc.buf.data(), &e2)) {
                     ++cpu_fail;
-                    return;
+                    break;
                 }
-                for (int32_t m = 0; m < task.n_tokens(); ++m) {
-                    const int32_t tk = task.tokens[static_cast<size_t>(m)];
-                    const float* xt = x_all + static_cast<int64_t>(tk) * x_stride;
-                    std::string e2;
-                    if (!expert_forward(ew, p, xt, &cpu_ws, buf.data(), &e2)) {
-                        ++cpu_fail;
-                        return;
-                    }
-                    axpy_f32(out_all + static_cast<int64_t>(tk) * out_stride,
-                             buf.data(),
-                             task.weights[static_cast<size_t>(m)], dim);
-                }
-            });
+                axpy_f32(out_all + static_cast<int64_t>(tk) * out_stride,
+                         lc.buf.data(),
+                         task.weights[static_cast<size_t>(m)], dim);
+            }
         }
-        for (auto& th : cpu_ths) th.join();
         if (cpu_fail.load() != 0) {
             if (error) *error = "batch: CPU lane 专家计算失败";
             return false;
@@ -1575,6 +1592,55 @@ bool moe_forward_batch(const MoeWeights& w, const MoeParams& p,
             std::fprintf(stderr,
                          "[SUM] layer=%2d tok=%d 并集vs精确 最大差 %.3e\n",
                          ws->last_layer, tk, mx);
+        }
+        std::fflush(stderr);
+    }
+
+    // ---- 对拍：主机按「路由顺序」重算 vs 并集实际结果（DSV41_AB_ORDER=1）----
+    //
+    // 两边用**同一份 picks/pickw**，专家集合与权重完全相同，唯一区别是
+    // 累加在哪里、按什么顺序：
+    //   并集：GPU 上按 expert id 升序累加（并按卡求和）
+    //   这里：主机上按路由顺序 j=0..k-1 累加
+    // 差 ≤1e-5 -> 0.42 是浮点顺序；仍 ~0.4 -> GPU 侧算的与主机侧不是同一组。
+    if (kAbOrder) {
+        MoeWorkspace ref_ws;
+        ref_ws.reserve(p);
+        std::vector<float> acc(static_cast<size_t>(dim), 0.0f);
+        std::vector<float> one(static_cast<size_t>(dim), 0.0f);
+        const int32_t kk = p.n_used;
+        for (int32_t t = 0; t < n_tok; ++t) {
+            std::fill(acc.begin(), acc.end(), 0.0f);
+            for (int32_t j = 0; j < kk; ++j) {
+                const int32_t e = picks[static_cast<size_t>(t) * kk + j];
+                const float ww = pickw[static_cast<size_t>(t) * kk + j];
+                ExpertWeights ew;
+                std::string e1;
+                if (!slice_expert(w, e, &ew, &e1)) continue;
+                if (!expert_forward(ew, p,
+                                    x_all + static_cast<int64_t>(t) * x_stride,
+                                    &ref_ws, one.data(), &e1)) {
+                    continue;
+                }
+                for (int32_t i = 0; i < dim; ++i) {
+                    acc[static_cast<size_t>(i)] +=
+                        ww * one[static_cast<size_t>(i)];
+                }
+            }
+            double mx = 0.0, s1 = 0.0, s2 = 0.0;
+            for (int32_t i = 0; i < dim; ++i) {
+                const double a = static_cast<double>(
+                    out_all[static_cast<int64_t>(t) * out_stride + i]);
+                const double b = static_cast<double>(acc[static_cast<size_t>(i)]);
+                const double d = std::fabs(a - b);
+                if (d > mx) mx = d;
+                s1 += a * a;
+                s2 += b * b;
+            }
+            std::fprintf(stderr,
+                         "[ABO] layer=%2d tok=%d |union|=%.4f |host|=%.4f "
+                         "maxdiff=%.3e\n",
+                         ws->last_layer, t, std::sqrt(s1), std::sqrt(s2), mx);
         }
         std::fflush(stderr);
     }
