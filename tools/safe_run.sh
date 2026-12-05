@@ -20,6 +20,24 @@ shift
 [ "${1:-}" = "--" ] && shift
 [ $# -gt 0 ] || { echo "没有要运行的命令"; exit 4; }
 
+# ---- 前置：机器是否干净 ----
+# 别的推理引擎或游戏在占卡 => 测出的数字不可比。已经因此作废过两批数据：
+# 两个进程同时跑，两卡显存被占满（7984/8192 MiB），共享专家单层 0.14 s -> 9~10 s。
+if [ "${SAFE_SKIP_CLEAN:-0}" != "1" ]; then
+  if ! bash "$(dirname "$0")/gpu_clean.sh" --quiet >/dev/null 2>&1; then
+    echo "[闸门] **机器不干净**："
+    bash "$(dirname "$0")/gpu_clean.sh" 2>/dev/null | sed 's/^/  /'
+    if [ "${SAFE_ALLOW_DIRTY:-0}" != "1" ]; then
+      echo "[闸门] 拒绝运行（避免又产生一批不可比的数字）。"
+      echo "[闸门] 确认无影响：SAFE_ALLOW_DIRTY=1 重跑；跳过检查：SAFE_SKIP_CLEAN=1"
+      exit 3
+    fi
+    echo "[闸门] SAFE_ALLOW_DIRTY=1，继续（数字可能不可比）"
+  else
+    echo "[闸门] 机器干净（无别的推理引擎/游戏占卡）"
+  fi
+fi
+
 WARM=0
 [ "${SAFE_WARM_UP:-1}" != "0" ] && WARM=1
 MIN_FREE_MB="${SAFE_MIN_FREE_MB:-2048}"
