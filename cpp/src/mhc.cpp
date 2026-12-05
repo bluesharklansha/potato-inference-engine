@@ -170,20 +170,38 @@ void hc_pre(const float* x, int32_t hc_mult, int32_t dim,
 
 void hc_post(const float* x, const float* residual, int32_t hc_mult,
              int32_t dim, const float* post, const float* comb, float* out) {
-    // model.py:
+    // 参考实现 model.py:967：
     //   y = post.unsqueeze(-1) * x.unsqueeze(-2)
     //       + torch.sum(comb.unsqueeze(-1) * residual.unsqueeze(-2), dim=2)
-    // 即 out[j][d] = post[j] * x[d] + Σ_k comb[j][k] * residual[k][d]
+    //
+    // 维度推导（保留 batch 维）：
+    //   residual [b,s,hc,d] --unsqueeze(-2)--> [b,s,hc,1,d]
+    //   comb     [b,s,hc,hc] --unsqueeze(-1)--> [b,s,hc,hc,1]
+    //   相乘 -> [b,s,hc,hc,d]；**sum(dim=2) 消掉的是第一个 hc 轴**
+    //   => out[j][d] = post[j] * x[d] + Σ_i comb[i][j] * residual[i][d]
+    //
+    // 也就是说 comb 是**列索引**（combᵀ），不是行索引。
+    //
+    // 这里原来写成了行索引（Σ_k comb[j][k]），与参考不一致：
+    //   * 本文件的 Sinkhorn 最后一步是 comb /= comb.sum(dim=0)（**列**归一，列和=1）。
+    //     列和恒为 1 只有在「按列加权」时才构成凸组合；按行加权会用 1±0.02 的权重去混。
+    //   * 实测（DSpark 侧用 torch 直接跑参考表达式判定）：行索引差 0.7678、
+    //     列索引差 0.0（逐位）；两种读法在残差流上最大差 4.5e-3 相对。
+    // 40 层残差混合每层 ~0.5% 会累积，所以必须按列。
     for (int32_t j = 0; j < hc_mult; ++j) {
         const float pj = post[j];
         float* dst = out + static_cast<int64_t>(j) * dim;
         for (int32_t d = 0; d < dim; ++d) dst[d] = pj * x[d];
+    }
 
-        const float* comb_row = comb + static_cast<size_t>(j) * hc_mult;
-        for (int32_t k = 0; k < hc_mult; ++k) {
-            const float c = comb_row[k];
+    // 按列加权：out[j] += comb[i][j] * residual[i]
+    for (int32_t i = 0; i < hc_mult; ++i) {
+        const float* comb_row = comb + static_cast<size_t>(i) * hc_mult;
+        const float* src = residual + static_cast<int64_t>(i) * dim;
+        for (int32_t j = 0; j < hc_mult; ++j) {
+            const float c = comb_row[j];
             if (c == 0.0f) continue;
-            const float* src = residual + static_cast<int64_t>(k) * dim;
+            float* dst = out + static_cast<int64_t>(j) * dim;
             for (int32_t d = 0; d < dim; ++d) dst[d] += c * src[d];
         }
     }
