@@ -1927,6 +1927,7 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
         struct LaneResult {
             std::vector<int32_t> eids;    // 本 lane 负责的专家 id
             std::vector<float> wws;       // 对应的路由权重
+            std::vector<int32_t> eks;     // 对应的「路由下标」(0..n_used-1)，用于最后固定顺序求和
             std::vector<float> out;       // 累积输出，p.dim 个 float
             bool ok = true;
             std::string err;
@@ -1976,6 +1977,13 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
             lanes[static_cast<size_t>(i)].out.assign(
                 static_cast<size_t>(p.dim), 0.0f);
         }
+
+        // ★ 固定求和顺序：每个专家把自己的输出写进 expert_out[k]（k = 路由下标），
+        //   最后按 k = 0..n_used-1 的顺序相加 —— 与「哪个 lane 先算完」「一次领几个」
+        //   无关。原来是每个 lane 自己累加、最后按 lane 顺序加，求和顺序跟着
+        //   动态认领的时序变，float 舍入也随之变（模型对这点扰动极其敏感）。
+        std::vector<float> expert_out(
+            static_cast<size_t>(p.n_used) * static_cast<size_t>(p.dim), 0.0f);
 
         // ---- 动态分工：共享任务队列 ----
         //
@@ -2114,23 +2122,33 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                 while (true) {
                     lane.eids.clear();
                     lane.wws.clear();
+                    lane.eks.clear();
                     while (static_cast<int32_t>(lane.eids.size()) < kPullGpu) {
                         const int32_t k = next_expert.fetch_add(1);
                         if (k >= p.n_used) break;
                         lane.eids.push_back(r.experts[static_cast<size_t>(k)]);
                         lane.wws.push_back(r.weights[static_cast<size_t>(k)]);
+                        lane.eks.push_back(k);
                     }
                     if (lane.eids.empty()) break;
                     lane_taken[i].fetch_add(
                         static_cast<int32_t>(lane.eids.size()),
                         std::memory_order_relaxed);
                     const auto _fb0 = std::chrono::steady_clock::now();
-                    bret = es->forward_batch(
-                        w.gate_exps, w.up_exps, w.down_exps,
-                        lane.eids.data(), lane.wws.data(),
-                        static_cast<int32_t>(lane.eids.size()), x,
-                        lane.out.data(), p.dim, p.inter_dim,
-                        p.swiglu_limit, 384, &e);
+                    // 逐专家写进自己的槽位 expert_out[k]，这样最后的求和顺序固定。
+                    // （forward_batch 内部是 zero(acc) -> axpy -> 覆盖写 y，
+                    //   所以不能像原来那样多批都写同一个 lane.out —— 后一批会
+                    //   把前一批覆盖掉。）
+                    bret = true;
+                    for (size_t j = 0; j < lane.eids.size() && bret; ++j) {
+                        const int32_t kk = lane.eks[j];
+                        bret = es->forward_batch(
+                            w.gate_exps, w.up_exps, w.down_exps,
+                            &lane.eids[j], &lane.wws[j], 1, x,
+                            expert_out.data() + static_cast<size_t>(kk) * p.dim,
+                            p.dim, p.inter_dim,
+                            p.swiglu_limit, 384, &e);
+                    }
                     lane_busy_us[i].fetch_add(
                         static_cast<int64_t>(
                             std::chrono::duration_cast<std::chrono::microseconds>(
@@ -2182,11 +2200,18 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                 for (;;) {
                     lane.eids.clear();
                     lane.wws.clear();
+                    lane.eks.clear();
                     while (static_cast<int32_t>(lane.eids.size()) < kPullCpu) {
-                        const int32_t k = next_expert.fetch_add(1);
-                        if (k >= p.n_used) break;
-                        // 先占一个名额再判断：占到了才自增，占不到就不动计数器
-                        // （原来的 fetch_add 先自增再比较，计数器比实际多 1）
+                        // ★ 先占名额，再领专家号。
+                        //
+                        // 原来顺序反了：先 `k = next_expert.fetch_add(1)`，再去 CAS
+                        // 抢 cpu_taken 的名额，抢不到就 break —— 这时 **k 已经被取走
+                        // 且被丢弃**，没有任何别的 lane 会再拿到它。于是每层都会
+                        // 少算一个专家（kCpuExperts=1 → 6 个路由专家只算了 5 个）。
+                        //
+                        // 这是 2026-11-28 f396662「动态分工」引入的。二分定位证据：
+                        //   75cb06f(good) → f396662(bad) → 120fa0a(把 CPU lane 默认关掉=g ood)
+                        //   而当前代码把 kCpuExperts 默认改回 1，于是又坏了。
                         int32_t cur = cpu_taken.load(std::memory_order_relaxed);
                         bool got = false;
                         while (cur < kCpuCap) {
@@ -2197,8 +2222,15 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                             }
                         }
                         if (!got) break;
+                        const int32_t k = next_expert.fetch_add(1);
+                        if (k >= p.n_used) {
+                            // 领到越界：把名额还回去，别让 cpu_taken 虚高
+                            (void)cpu_taken.fetch_sub(1, std::memory_order_relaxed);
+                            break;
+                        }
                         lane.eids.push_back(r.experts[static_cast<size_t>(k)]);
                         lane.wws.push_back(r.weights[static_cast<size_t>(k)]);
+                        lane.eks.push_back(k);
                     }
                     if (lane.eids.empty()) break;
                     cpu_batches += 1;
@@ -2213,7 +2245,17 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                         lane.err = "cpu_expert_mt 失败";
                         return;
                     }
-                    axpy_f32(lane.out.data(), tmp.data(), lane.wws[j], p.dim);
+                    // 写进该专家自己的槽位（按路由下标），不累加到 lane.out ——
+                    // 最后统一按 k 顺序求和，结果与调度时序无关。
+                    {
+                        const int32_t kk = lane.eks[j];
+                        float* dst = expert_out.data() +
+                                     static_cast<size_t>(kk) * p.dim;
+                        const float ww = lane.wws[j];
+                        for (int32_t d = 0; d < p.dim; ++d) {
+                            dst[d] = ww * tmp[static_cast<size_t>(d)];
+                        }
+                    }
                 }
                 }
                 const double _ms = std::chrono::duration<double, std::milli>(
@@ -2274,11 +2316,16 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
         }
         if (!all_ok) return false;
 
-        // 各 lane 的部分和相加（权重已在 forward_batch 内部乘好）。
-        // 注意：累加顺序与原来的「按 k 顺序」不同，float 舍入会变。
-        for (int32_t i = 0; i < n_lanes; ++i) {
-            axpy_f32(y.data(), lanes[static_cast<size_t>(i)].out.data(),
-                     1.0f, p.dim);
+        // ★ 固定求和顺序：按路由下标 k = 0..n_used-1 相加。
+        // 原来是「每个 lane 自己累加 -> 最后按 lane 下标加」，而 lane 下标
+        // 对应哪些专家取决于动态认领的时序，float 求和顺序因此每次都不同。
+        // 现在每个专家的加权结果都在 expert_out[k]，按 k 顺序加就与调度无关。
+        for (int32_t k = 0; k < p.n_used; ++k) {
+            const float* src =
+                expert_out.data() + static_cast<size_t>(k) * p.dim;
+            for (int32_t d = 0; d < p.dim; ++d) {
+                y[static_cast<size_t>(d)] += src[d];
+            }
         }
     } else {
 

@@ -1411,6 +1411,20 @@ bool Transformer::forward_prefill_batch(const int32_t* tokens, int32_t n,
                     std::fprintf(stderr, "[PF] layer %2d tok %d engram end\n", l, t);
                     std::fflush(stderr);
                 }
+                // engram 注入后立刻 dump（定位分叉用；layer 1 是第一个 engram 层）
+                if (const char* abdir = std::getenv("DSV41_AB_LAYERS_DIR")) {
+                    if (t == n - 1) {
+                        char path[512];
+                        std::snprintf(path, sizeof(path), "%s/prefill_eng_L%02d.bin",
+                                      abdir, l);
+                        if (FILE* f = std::fopen(path, "wb")) {
+                            std::fwrite(s.data(), sizeof(float),
+                                        static_cast<size_t>(hc) *
+                                            static_cast<size_t>(dim), f);
+                            std::fclose(f);
+                        }
+                    }
+                }
             }
             std::string sub;
             auto& w = bws[static_cast<size_t>(t)];
@@ -1810,6 +1824,31 @@ bool Transformer::forward_prefill_batch(const int32_t* tokens, int32_t n,
                         pmn[static_cast<size_t>(t)].data(),
                         static_cast<size_t>(hc) * sizeof(float));
         }
+
+        // ---- 逐层隐状态 dump（DSV41_AB_LAYERS_DIR=<目录> 时开启）----
+        //
+        // 用途：定位 forward_prefill_batch（批量）与 forward_token（逐 token）在
+        // 哪一层开始分叉。实测两者在同一因果上下文上的最终 logits 差 32%，
+        // argmax 都不同 —— 所以必须逐层比，而不是只看最后。
+        //
+        // 只 dump 最后一个 token（t = n-1，位置 pos0+n-1），因为逐 token 路径
+        // 那边比的是同一个位置。
+        if (const char* abdir = std::getenv("DSV41_AB_LAYERS_DIR")) {
+            char path[512];
+            std::snprintf(path, sizeof(path), "%s/prefill_L%02d.bin", abdir, l);
+            if (FILE* f = std::fopen(path, "wb")) {
+                std::fwrite(st[static_cast<size_t>(n - 1)].data(),
+                            sizeof(float),
+                            static_cast<size_t>(hc) * static_cast<size_t>(dim), f);
+                std::fclose(f);
+            }
+            std::snprintf(path, sizeof(path), "%s/prefill_pm_L%02d.bin", abdir, l);
+            if (FILE* f = std::fopen(path, "wb")) {
+                std::fwrite(pm[static_cast<size_t>(n - 1)].data(), sizeof(float),
+                            static_cast<size_t>(hc), f);
+                std::fclose(f);
+            }
+        }
         // 逐层 attention 分段（DSV41_PF_ATTN_PROF=1）
         //
         // 与 forward_token 的 [STAGE] 同构，只是粒度是「一层 × 一批 n 个 token」。
@@ -1895,6 +1934,38 @@ bool Transformer::forward_token(int32_t token_id, int64_t pos, float* logits,
     // ---- 3. one-hot pre_mix ----
     make_identity_pre_mix(pre_mix_.data(), p_.hc_mult);
 
+    // ---- CED 探针：decoder 层的 KV 从 H_{L/2} 投影（DSV41_CED_KV=1）----
+    //
+    // 官方技术报告 §2.2 CED（Causal Encoder-Decoder, inspired by YoCo）：
+    //   "For the upper half layers (i.e., the decoder, l > L/2), the KV entries are
+    //    not derived from their respective hidden states H_l. Instead, they are
+    //    projected directly from the hidden state of the (L/2)-th layer, H_{L/2}"
+    //   -> C_l = H_{L/2} · W^KV_l
+    //
+    // 本引擎原实现是每层用自己的隐状态算 KV。这个开关用来验证 CED 是否成立：
+    // 打开后，l >= L/2 的层改用 H_{L/2} 过本层的 wkv + kv_norm，注入 pre_kv。
+    //
+    // 近似说明：H_{L/2} 在本实现里是 hc_mult 条副本，这里取**平均**折叠成 dim 维
+    // （不是用 learned 的 hc_pre）。若 CED 真成立，即便用这个近似也应该看到
+    // 质量的显著变化；若毫无变化，说明 CED 不是本 checkpoint 的行为。
+    static const bool kCedKv = std::getenv("DSV41_CED_KV") != nullptr;
+    const int32_t ced_half = p_.n_layers / 2;
+    std::vector<float> ced_h20;
+    std::vector<float> ced_col;
+    std::vector<float> ced_kv;
+    std::vector<float> ced_kvn;
+    std::vector<float> ced_scratch;
+    int32_t ced_head_dim = 0;
+    if (kCedKv && p_.n_layers > 1) {
+        ced_head_dim = static_cast<int32_t>(
+            layers_[static_cast<size_t>(ced_half)].attn.wkv.n_out);
+        ced_h20.assign(static_cast<size_t>(p_.hc_mult) * p_.dim, 0.0f);
+        ced_col.assign(static_cast<size_t>(p_.dim), 0.0f);
+        ced_kv.assign(static_cast<size_t>(ced_head_dim), 0.0f);
+        ced_kvn.assign(static_cast<size_t>(ced_head_dim), 0.0f);
+        block_params_[static_cast<size_t>(0)].attn.pre_kv = nullptr;
+    }
+
     // ---- 4. 逐层 ----
     for (int32_t l = 0; l < p_.n_layers; ++l) {
         // Engram：在 Block 之前注入残差流（官方 model.py 的顺序）
@@ -1925,6 +1996,18 @@ bool Transformer::forward_token(int32_t token_id, int64_t pos, float* logits,
                 engram_weights_[static_cast<size_t>(l)], engram_params_,
                 stream_.data(), hasher_, &engram_cache_, token_ids_.data(),
                 pos, &engram_ws_, nullptr);
+            // engram 注入后立刻 dump（与批量路径那份对称）
+            if (const char* abdir = std::getenv("DSV41_AB_LAYERS_DIR")) {
+                char path[512];
+                std::snprintf(path, sizeof(path), "%s/token_eng_L%02d.bin",
+                              abdir, l);
+                if (FILE* f = std::fopen(path, "wb")) {
+                    std::fwrite(stream_.data(), sizeof(float),
+                                static_cast<size_t>(p_.hc_mult) *
+                                    static_cast<size_t>(p_.dim), f);
+                    std::fclose(f);
+                }
+            }
             block_profile().engram_ms +=
                 std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - _et0)
@@ -1982,6 +2065,34 @@ bool Transformer::forward_token(int32_t token_id, int64_t pos, float* logits,
             }
         }
 
+        // ---- CED：decoder 层的 KV 从 H_{L/2} 投影 ----
+        if (kCedKv) {
+            auto& bp_a = block_params_[static_cast<size_t>(l)].attn;
+            if (l >= ced_half && !ced_h20.empty()) {
+                for (int32_t d = 0; d < p_.dim; ++d) ced_col[static_cast<size_t>(d)] = 0.0f;
+                for (int32_t j = 0; j < p_.hc_mult; ++j) {
+                    const float* src =
+                        ced_h20.data() + static_cast<size_t>(j) * p_.dim;
+                    for (int32_t d = 0; d < p_.dim; ++d) {
+                        ced_col[static_cast<size_t>(d)] += src[d];
+                    }
+                }
+                const float inv = 1.0f / static_cast<float>(p_.hc_mult);
+                for (int32_t d = 0; d < p_.dim; ++d) {
+                    ced_col[static_cast<size_t>(d)] *= inv;
+                }
+                if (matvec_quant(layers_[static_cast<size_t>(l)].attn.wkv,
+                                 ced_col.data(), ced_kvn.data(), &ced_scratch)) {
+                    rms_norm(ced_kvn.data(),
+                             layers_[static_cast<size_t>(l)].attn.kv_norm.data(),
+                             ced_kv.data(), ced_head_dim, p_.norm_eps);
+                    bp_a.pre_kv = ced_kv.data();
+                }
+            } else {
+                bp_a.pre_kv = nullptr;
+            }
+        }
+
         if (!block_forward_token(layers_[static_cast<size_t>(l)],
                                  block_params_[static_cast<size_t>(l)],
                                  stream_.data(), pre_mix_.data(),
@@ -1994,6 +2105,32 @@ bool Transformer::forward_token(int32_t token_id, int64_t pos, float* logits,
         }
         std::memcpy(pre_mix_.data(), pre_mix_next_.data(),
                     static_cast<size_t>(p_.hc_mult) * sizeof(float));
+
+        // CED：第 L/2 层结束时把隐状态存成 H_{L/2}（decoder 层的 KV 用它）
+        if (kCedKv && l == ced_half - 1 && !ced_h20.empty()) {
+            std::memcpy(ced_h20.data(), stream_.data(),
+                        sizeof(float) * static_cast<size_t>(p_.hc_mult) *
+                            static_cast<size_t>(p_.dim));
+        }
+
+        // ---- 逐层隐状态 dump（与 forward_prefill_batch 里那份对称）----
+        // 见批量路径里的说明：用来定位两条路径从哪一层开始分叉。
+        if (const char* abdir = std::getenv("DSV41_AB_LAYERS_DIR")) {
+            char path[512];
+            std::snprintf(path, sizeof(path), "%s/token_L%02d.bin", abdir, l);
+            if (FILE* f = std::fopen(path, "wb")) {
+                std::fwrite(stream_.data(), sizeof(float),
+                            static_cast<size_t>(p_.hc_mult) *
+                                static_cast<size_t>(p_.dim), f);
+                std::fclose(f);
+            }
+            std::snprintf(path, sizeof(path), "%s/token_pm_L%02d.bin", abdir, l);
+            if (FILE* f = std::fopen(path, "wb")) {
+                std::fwrite(pre_mix_.data(), sizeof(float),
+                            static_cast<size_t>(p_.hc_mult), f);
+                std::fclose(f);
+            }
+        }
 
         // ---- 逐层诊断（DSV41_LAYER_DIAG=1 时开启）----
         //

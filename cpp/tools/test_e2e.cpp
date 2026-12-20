@@ -386,10 +386,36 @@ int main(int argc, char** argv) {
             std::vector<float> lg(static_cast<size_t>(nv), 0.0f);
             std::string e3;
             const bool seq = (std::getenv("DSV41_VERIFY_SEQ") != nullptr);
+            // CED 探针（DSV41_CED_PROBE=1）：
+            //
+            //   官方技术报告的 CED 架构说：upper half（decoder, l > L/2）的 KV 不是从
+            //   自己的 H_l 投影，而是从第 L/2 层的 H_{L/2} 投影。若成立，则 prefill
+            //   只需要让 encoder 半看全部位置、decoder 半只算**最后一个位置**。
+            //
+            //   A（默认批量）：一次 prefill 全部 nb 个 token，40 层都看 nb 个位置
+            //   B（本探针）  ：prefill 前 nb-1 个 token（此时 40 层都只看这 nb-1 个），
+            //                  再单独 forward_token 最后一个 token（40 层只看 1 个位置）
+            //
+            //   若 A 与 B 的 logits 一致 -> CED 成立，decoder 半的逐位置计算可以省掉；
+            //   不一致 -> 不是 CED，decoder 半必须逐位置算。
+            //
+            //   注意：compressor_step 非幂等，A/B 必须在**两个独立进程**里跑，
+            //   不能在同一进程里连跑两种模式。
+            const bool ced_b = (std::getenv("DSV41_CED_PROBE") != nullptr) && nb >= 2;
             bool ok3 = true;
             if (seq) {
                 for (int32_t i = 0; i <= nb && ok3; ++i) {
                     ok3 = model.forward_token(ids[static_cast<size_t>(i)], i,
+                                              lg.data(), &e3);
+                }
+            } else if (ced_b) {
+                ok3 = model.forward_token(ids[0], 0, lg.data(), &e3);
+                if (ok3) {
+                    ok3 = model.forward_prefill_batch(
+                        ids.data() + 1, nb - 1, 1, lg.data(), &e3);
+                }
+                if (ok3) {
+                    ok3 = model.forward_token(ids[static_cast<size_t>(nb)], nb,
                                               lg.data(), &e3);
                 }
             } else {
@@ -399,7 +425,8 @@ int main(int argc, char** argv) {
                         ids.data() + 1, nb, 1, lg.data(), &e3);
                 }
             }
-            std::printf("[PREFILL-BATCH] mode=%s nb=%d ", seq ? "seq" : "batch", nb);
+            std::printf("[PREFILL-BATCH] mode=%s nb=%d ",
+                        seq ? "seq" : (ced_b ? "cedB(enc-only-for-n-1)" : "batch"), nb);
             if (!ok3) {
                 std::printf("FAILED %s\n", e3.c_str());
                 return 1;
