@@ -1,6 +1,7 @@
 // ============================================================================
 // attention_forward.cpp
 // ============================================================================
+#include <thread>
 #include "attention_forward.hpp"
 
 #include "rope_freq.hpp"
@@ -19,10 +20,16 @@
 #include "csa2_compress.hpp"
 #include "gpu_weights.hpp"
 
+#include "cuda/gemv_qk.cuh"
+
 #include <cmath>
+#include <functional>
 #include <vector>
 #include <cstring>
 #include <algorithm>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace dsv41 {
 namespace {
@@ -40,6 +47,11 @@ inline void attn_add(double* dst, std::chrono::steady_clock::time_point t0) {
 }
 
 }  // namespace
+
+// 复用 csa2.cpp 的常驻注意力线程池（避免每次调用 spawn 线程；decode 下
+// 每层一次调用，spawn 开销曾是 attn.core 13.5 ms -> 230 ms 的主因）。
+void attn_parallel_ranges(
+    int64_t n, const std::function<void(int64_t, int64_t)>& fn);
 
 
 
@@ -198,7 +210,8 @@ void AttnWorkspace::reserve(const AttnParams& p, int32_t dim) {
     q.resize(static_cast<size_t>(p.n_heads) * p.head_dim);
 
     // 诊断缓冲：只在 dump 开关打开时分配（平时零开销）
-    if (std::getenv("DSV41_DUMP_ATTN") != nullptr) {
+    static const bool kDumpAttn = (std::getenv("DSV41_DUMP_ATTN") != nullptr);
+    if (kDumpAttn) {
         q_full.resize(static_cast<size_t>(p.n_heads) * p.head_dim);
         kv_full.resize(static_cast<size_t>(p.head_dim));
     }
@@ -499,7 +512,10 @@ bool attn_out_proj(const AttnWeights& w, const AttnParams& p, float* o,
     // 在 wo_a 的 einsum 之前把 o 过一遍 e4m3 舍入。
     // 官方注释：「convert.py dequantizes it to bf16; quantize/dequantize o
     // before einsum」。
-    if (std::getenv("DSV41_NO_ACTQ") == nullptr) {
+    // getenv 每次是 CRT 调用（扫描整个环境块），必须缓存：prefill 每 token
+    // 每层都要过这里（n=200 时 8000 次/层）。
+    static const bool kNoActq = (std::getenv("DSV41_NO_ACTQ") != nullptr);
+    if (!kNoActq) {
         // 官方 model.py:786-787：
         //   o = o.view(bsz, seqlen, self.n_local_groups, -1)     # [*, 8, 4096]
         //   act_quant(o, fp8_block_size, scale_fmt, scale_dtype, True)
@@ -649,6 +665,8 @@ bool attn_out_proj(const AttnWeights& w, const AttnParams& p, float* o,
     return true;
 }
 
+}  // namespace
+
 /// 稀疏注意力的批量版：n_q 个 query 共用同一张 kv 表（对应 sparse_attn）。
 ///
 /// **逐位等价性**：每个 (query, head) 的算术次序与 csa2.cpp 的 sparse_attn
@@ -659,75 +677,106 @@ bool attn_out_proj(const AttnWeights& w, const AttnParams& p, float* o,
 ///
 /// 顺带把 scores_max / sum_exp 从每次调用的 std::vector 分配改成外部缓冲：
 /// 原来每个 query 每次都要分配 2 x 64 个 float。
+namespace {
+
+template <typename Fn>
+void attn_parallel(int64_t n, Fn&& fn) {
+    attn_parallel_ranges(
+        n, [&fn](int64_t a, int64_t b) { fn(a, b); });
+}
+
+// 在线 softmax 更新（沿 d 向量化；先 mul 后 add，不用 FMA -> 逐位一致）
+inline void attn_rescale_axpy(float* oh, const float* kvt, float sc, float w,
+                              int32_t head_dim) {
+    int32_t d = 0;
+#if defined(__AVX2__)
+    const __m256 vsc = _mm256_set1_ps(sc);
+    const __m256 vw = _mm256_set1_ps(w);
+    for (; d + 8 <= head_dim; d += 8) {
+        const __m256 vo = _mm256_loadu_ps(oh + d);
+        const __m256 vk = _mm256_loadu_ps(kvt + d);
+        _mm256_storeu_ps(
+            oh + d,
+            _mm256_add_ps(_mm256_mul_ps(vo, vsc), _mm256_mul_ps(vw, vk)));
+    }
+#endif
+    for (; d < head_dim; ++d) oh[d] = oh[d] * sc + w * kvt[d];
+}
+
+inline void attn_scale(float* oh, float inv, int32_t head_dim) {
+    int32_t d = 0;
+#if defined(__AVX2__)
+    const __m256 vi = _mm256_set1_ps(inv);
+    for (; d + 8 <= head_dim; d += 8) {
+        _mm256_storeu_ps(oh + d, _mm256_mul_ps(_mm256_loadu_ps(oh + d), vi));
+    }
+#endif
+    for (; d < head_dim; ++d) oh[d] *= inv;
+}
+
+}  // namespace
+
 void sparse_attn_batch(const float* q, const float* kv, const float* attn_sink,
                        const int32_t* idx, int32_t idx_stride, int32_t n_q,
                        int32_t n_kv, int32_t n_heads, int32_t head_dim,
                        int32_t width, float softmax_scale, float* out,
                        float* smax_all, float* ssum_all) {
-    // kernel.py 用 -1e30 而不是 -inf（全 -1 的行否则会 exp(-inf-(-inf))=NaN）
     constexpr float kNegHuge = -1e30f;
     const int64_t q_stride = static_cast<int64_t>(n_heads) * head_dim;
+    const int64_t total = static_cast<int64_t>(n_q) * n_heads;
 
-    for (int32_t m = 0; m < n_q; ++m) {
-        const float* qm = q + static_cast<int64_t>(m) * q_stride;
-        float* om = out + static_cast<int64_t>(m) * q_stride;
-        const int32_t* row = idx + static_cast<int64_t>(m) * idx_stride;
-        float* smax = smax_all + static_cast<int64_t>(m) * n_heads;
-        float* ssum = ssum_all + static_cast<int64_t>(m) * n_heads;
+    // 并行：(query, head) 两两独立，按 (m,h) 分块。
+    // 每个 (m,h) 内部仍是 t 递增 / d 递增的原次序 -> 与串行版逐位相同。
+    attn_parallel(total, [&](int64_t b0, int64_t b1) {
+        for (int64_t ji = b0; ji < b1; ++ji) {
+            const int32_t m = static_cast<int32_t>(ji / n_heads);
+            const int32_t h = static_cast<int32_t>(ji % n_heads);
+            const float* qh = q + static_cast<int64_t>(m) * q_stride +
+                              static_cast<int64_t>(h) * head_dim;
+            float* oh = out + static_cast<int64_t>(m) * q_stride +
+                        static_cast<int64_t>(h) * head_dim;
+            const int32_t* row = idx + static_cast<int64_t>(m) * idx_stride;
 
-        for (int32_t h = 0; h < n_heads; ++h) {
-            smax[h] = kNegHuge;
-            ssum[h] = 0.0f;
-            float* oh = om + static_cast<int64_t>(h) * head_dim;
-            for (int32_t d = 0; d < head_dim; ++d) oh[d] = 0.0f;
-        }
+            float smax = kNegHuge;
+            float ssum = 0.0f;
+            std::memset(oh, 0, static_cast<size_t>(head_dim) * sizeof(float));
 
-        // 主循环：逐 KV 位置（次序与 sparse_attn 相同）
-        for (int32_t t = 0; t < width; ++t) {
-            const int32_t kvi = row[t];
-            if (kvi < 0 || kvi >= n_kv) continue;   // -1 表示无内容
-            const float* kvt = kv + static_cast<int64_t>(kvi) * head_dim;
-            for (int32_t h = 0; h < n_heads; ++h) {
-                const float* qh = qm + static_cast<int64_t>(h) * head_dim;
+            for (int32_t t = 0; t < width; ++t) {
+                const int32_t kvi = row[t];
+                if (kvi < 0 || kvi >= n_kv) continue;
+                const float* kvt = kv + static_cast<int64_t>(kvi) * head_dim;
+
                 float acc = 0.0f;
                 for (int32_t d = 0; d < head_dim; ++d) {
-                    acc += static_cast<float>(qh[d]) * kvt[d];
+                    acc += qh[d] * kvt[d];
                 }
-                const float s = static_cast<float>(acc) * softmax_scale;
-                const float new_max = std::max(smax[h], s);
-                const float sc = std::exp(smax[h] - new_max);
-                const float w = std::exp(s - new_max);
-                ssum[h] = ssum[h] * sc + w;
-                float* oh = om + static_cast<int64_t>(h) * head_dim;
-                for (int32_t d = 0; d < head_dim; ++d) {
-                    oh[d] = oh[d] * sc + w * kvt[d];
-                }
-                smax[h] = new_max;
-            }
-        }
+                const float sv = acc * softmax_scale;
 
-        // attn_sink 加进**分母**（kernel.py:382）
-        for (int32_t h = 0; h < n_heads; ++h) {
+                const float new_max = std::max(smax, sv);
+                const float sc = std::exp(smax - new_max);
+                const float w = std::exp(sv - new_max);
+                ssum = ssum * sc + w;
+                attn_rescale_axpy(oh, kvt, sc, w, head_dim);
+                smax = new_max;
+            }
+
             const float sink = attn_sink ? attn_sink[h] : kNegHuge;
-            ssum[h] += std::exp(sink - smax[h]);
-        }
+            ssum += std::exp(sink - smax);
 
-        // 归一化
-        for (int32_t h = 0; h < n_heads; ++h) {
-            float* oh = om + static_cast<int64_t>(h) * head_dim;
-            const float den = ssum[h];
-            if (den > 0.0f) {
-                const float inv = 1.0f / den;
-                for (int32_t d = 0; d < head_dim; ++d) oh[d] *= inv;
+            if (ssum > 0.0f) {
+                const float inv = 1.0f / ssum;
+                attn_scale(oh, inv, head_dim);
             } else {
-                // 全无效索引 + 无 sink 支撑：输出全零（与训练 kernel 约定一致）
-                for (int32_t d = 0; d < head_dim; ++d) oh[d] = 0.0f;
+                std::memset(oh, 0,
+                            static_cast<size_t>(head_dim) * sizeof(float));
             }
+
+            if (smax_all != nullptr) smax_all[ji] = smax;
+            if (ssum_all != nullptr) ssum_all[ji] = ssum;
         }
-    }
+    });
 }
 
-}  // namespace
 
 bool attn_forward_token(const AttnWeights& w, const AttnParams& p,
                         const float* x, int64_t pos, LayerKvCache* cache,
@@ -744,6 +793,16 @@ bool attn_forward_token(const AttnWeights& w, const AttnParams& p,
 
     const int32_t dim = p.n_heads > 0 ? 5120 : 5120;   // hidden_size 固定 5120
     ws->reserve(p, dim);
+
+    // 环境变量只读一次（MSVC std::getenv 每次扫描环境块，实测 ~5us；
+    // 原来在 64 个头的 q RoPE 循环里每头调一次 -> attn.rope 13.6ms/token）。
+    static const bool kNoActq = (std::getenv("DSV41_NO_ACTQ") != nullptr);
+    static const bool kNoRope = (std::getenv("DSV41_NO_ROPE") != nullptr);
+    static const bool kNoInvRope =
+        (std::getenv("DSV41_NO_INV_ROPE") != nullptr);
+    static const bool kAttnStats = (std::getenv("DSV41_ATTN_STATS") != nullptr);
+    static const char* const kDumpAttn = std::getenv("DSV41_DUMP_ATTN");
+    static const bool kZeroAttn = (std::getenv("DSV41_ZERO_ATTN") != nullptr);
 
     // ---- 1. qr = q_norm(wq_a(x)) ----
     const auto _t_qr = attn_ts();
@@ -784,7 +843,7 @@ bool attn_forward_token(const AttnWeights& w, const AttnParams& p,
 
     for (int32_t h = 0; h < p.n_heads; ++h) {
         float* qh = ws->q.data() + static_cast<int64_t>(h) * p.head_dim;
-        if (std::getenv("DSV41_NO_ROPE") != nullptr) continue;
+        if (kNoRope) continue;
         // rope_theta 必须与 kv 用同一个！
         //
         // 官方 model.py 里 q 和 kv 共用同一个 freqs_cis，而 freqs_cis 在
@@ -829,13 +888,13 @@ bool attn_forward_token(const AttnWeights& w, const AttnParams& p,
                     static_cast<size_t>(p.head_dim) * sizeof(float));
     }
 
-    if (std::getenv("DSV41_NO_ROPE") == nullptr)
-    rope_tail(ws->kv.data(), p.head_dim, p.rope_head_dim, pos,
-              p.compress_ratio > 0 ? p.compress_rope_theta : p.rope_theta,
-              false);
+    if (!kNoRope)
+        rope_tail(ws->kv.data(), p.head_dim, p.rope_head_dim, pos,
+                  p.compress_ratio > 0 ? p.compress_rope_theta : p.rope_theta,
+                  false);
     attn_add(&block_profile().attn_kv_ms, _t_kv);
 
-    if (std::getenv("DSV41_ATTN_STATS") != nullptr) {
+    if (kAttnStats) {
         double ss_q = 0.0, ss_kv = 0.0;
         for (int32_t i = 0; i < p.n_heads * p.head_dim; ++i) {
             const double v = ws->q[static_cast<size_t>(i)];
@@ -863,7 +922,7 @@ bool attn_forward_token(const AttnWeights& w, const AttnParams& p,
     // fp8_block_size 默认 128，但 V4.1 的 KV 是 block 32（见 reference repo
     // 的 11-v41-kv-layout.patch：「SWA KV as all 512 values in e4m3
     // blocks of 32 with UE8M0 scales」）。
-    if (std::getenv("DSV41_NO_ACTQ") == nullptr) {
+    if (!kNoActq) {
         act_quant_dequant_inplace(ws->kv.data(), p.head_dim, 32, true);
     }
 
@@ -1026,7 +1085,7 @@ bool attn_forward_token(const AttnWeights& w, const AttnParams& p,
     //
     // 只 dump 第一次（pos=0 的第一层），避免写爆磁盘。
     // 文件格式见 cpp/tools/diag_dump_attn.cpp 的说明。
-    if (const char* dp = std::getenv("DSV41_DUMP_ATTN")) {
+    if (const char* dp = kDumpAttn) {
         // 文件名带层号和 pos，避免不同层互相覆盖。
         //
         // 原来只用 _pNN，同一 pos 的 40 层全写同一个文件名，
@@ -1108,8 +1167,8 @@ bool attn_forward_token(const AttnWeights& w, const AttnParams& p,
     // 64 次 rope_tail 调用，每次 32 对旋转，不算免费。
     const auto _t_rope2 = attn_ts();
     // A/B：DSV41_NO_INV_ROPE=1 时跳过输出逆旋转
-    if (std::getenv("DSV41_NO_INV_ROPE") == nullptr) {
-        if (std::getenv("DSV41_NO_ROPE") == nullptr) {
+    if (!kNoInvRope) {
+        if (!kNoRope) {
         for (int32_t h = 0; h < p.n_heads; ++h) {
             float* oh = ws->o.data() + static_cast<int64_t>(h) * p.head_dim;
             const float rtheta = (p.compress_ratio > 0) ? p.compress_rope_theta
@@ -1135,7 +1194,7 @@ bool attn_forward_token(const AttnWeights& w, const AttnParams& p,
 
     // A/B：DSV41_ZERO_ATTN=1 时把 attention 输出置零，
     // 用来判断 attention 到底贡献了多少（如果置零后 logits 几乎不变，说明它没起作用）
-    if (std::getenv("DSV41_ZERO_ATTN") != nullptr) {
+    if (kZeroAttn) {
         for (int32_t i = 0; i < dim; ++i) out[i] = 0.0f;
     }
 
@@ -1224,8 +1283,8 @@ bool attn_forward_batch(const AttnWeights& w, const AttnParams& p,
 
     const bool pre_ok =
         (in.qr != nullptr && in.q != nullptr && in.kv != nullptr);
-    const bool no_rope = (std::getenv("DSV41_NO_ROPE") != nullptr);
-    const bool no_actq = (std::getenv("DSV41_NO_ACTQ") != nullptr);
+    static const bool no_rope = (std::getenv("DSV41_NO_ROPE") != nullptr);
+    static const bool no_actq = (std::getenv("DSV41_NO_ACTQ") != nullptr);
     const float rtheta =
         (p.compress_ratio > 0) ? p.compress_rope_theta : p.rope_theta;
 
@@ -1521,7 +1580,9 @@ bool attn_forward_batch(const AttnWeights& w, const AttnParams& p,
 
     // ---- 6. 逆 RoPE（逐 token：角度依赖 pos）----
     const auto _t_rope2 = attn_ts();
-    if (!no_rope && std::getenv("DSV41_NO_INV_ROPE") == nullptr) {
+    static const bool no_inv_rope =
+        (std::getenv("DSV41_NO_INV_ROPE") != nullptr);
+    if (!no_rope && !no_inv_rope) {
         for (int32_t t = 0; t < n; ++t) {
             float* ot = bs->o.data() + static_cast<int64_t>(t) * qsr;
             for (int32_t h = 0; h < nh; ++h) {
@@ -1535,20 +1596,165 @@ bool attn_forward_batch(const AttnWeights& w, const AttnParams& p,
 
     // ---- 7. 输出投影：act_quant(o) -> wo_a（8 组）-> wo_b ----
     //
-    // wo_a / wo_b 的权重对 n 个 token 是同一份，这里逐 token 调用；
-    // 权重流量已经是「一次读、n 次用」的量级（GPU 常驻 + 8 组一次同步）。
+    // ★ 批量：n 个 token 共用同一份 wo 权重（都是 Q5_K），用 gemv_q5k_batched
+    //   （x-batched：一份权重读一遍算 n 个 token）。
+    //   原来逐 token 调 attn_out_proj：n=200 时 wo 占 ~300-350 ms/层，
+    //   权重每个 token 都要重读一遍（52 MB × n）。
+    //
+    //   布局处理：
+    //     * o 是 [n][qsr=32768]，wo_a 的第 g 组只吃 [t][g*4096 .. +4096)
+    //       而 gemv_*_batched 要求 x 是 [n_tok][n_cols] 连续 ->
+    //       先在 host 侧按 group-major 打包（[g][t][4096]）
+    //     * 8 组的输出 [n][1024] 需要拼成 [n][8192]（wo_b 的输入）-> host 侧 interleave
+    //     * 再一套 batched 跑 wo_b（5120 × 8192）
+    //   逐位相同：gemv_q5k_batched 的每 (token,row) 累加次序与 gemv_q5k 一致。
     const auto _t_wo = attn_ts();
-    for (int32_t t = 0; t < n; ++t) {
-        float* ot = bs->o.data() + static_cast<int64_t>(t) * qsr;
-        if (!attn_out_proj(w, p, ot, toks[t].ws, toks[t].out, _t_wo, error)) {
-            return false;
+    bool wo_batch_done = false;
+    {
+        static const bool kNoWoBatch =
+            (std::getenv("DSV41_NO_WO_BATCH") != nullptr);
+        const int32_t ng = p.o_groups;
+        const int32_t group_in = qsr / ng;
+        const int32_t group_out = p.o_lora_rank;
+        const int32_t no_out = ng * group_out;
+        bool all_q5k = (ng > 0 && ng <= 8 && w.wo_b.gpu != nullptr &&
+                        w.wo_b.type_id == 13 && w.wo_b.n_in == no_out &&
+                        w.wo_b.n_out == dim);
+        for (int32_t g = 0; g < ng && all_q5k; ++g) {
+            if (w.wo_a_groups[g] == nullptr ||
+                w.wo_a_groups[g]->type_id != 13) {
+                all_q5k = false;
+            }
+        }
+        if (!kNoWoBatch && n > 1 && all_q5k) {
+            // act_quant：逐 token、逐组（与 attn_out_proj 里完全一致）
+            if (std::getenv("DSV41_NO_ACTQ") == nullptr) {
+                for (int32_t t = 0; t < n; ++t) {
+                    for (int32_t g = 0; g < ng; ++g) {
+                        act_quant_dequant_inplace(
+                            bs->o.data() + static_cast<int64_t>(t) * qsr +
+                                static_cast<int64_t>(g) * group_in,
+                            group_in, /*block=*/32, /*round_scale=*/true);
+                    }
+                }
+            }
+            static float* d_xp = nullptr;
+            static float* d_ya = nullptr;
+            static float* d_oc = nullptr;
+            static float* d_yb = nullptr;
+            static size_t cap_xp = 0, cap_ya = 0, cap_oc = 0, cap_yb = 0;
+            const size_t need_xp = static_cast<size_t>(n) * qsr;
+            const size_t need_ya = static_cast<size_t>(n) * group_out;
+            const size_t need_oc = static_cast<size_t>(n) * no_out;
+            const size_t need_yb = static_cast<size_t>(n) * dim;
+            bool alloc_ok = true;
+            auto grow = [&](float** ptr, size_t* cap, size_t need) {
+                if (*cap >= need) return;
+                if (*ptr) (void)cudaFree(*ptr);
+                *ptr = nullptr;
+                *cap = 0;
+                if (cudaMalloc(ptr, need * sizeof(float)) != cudaSuccess) {
+                    alloc_ok = false;
+                    return;
+                }
+                *cap = need;
+            };
+            grow(&d_xp, &cap_xp, need_xp);
+            grow(&d_ya, &cap_ya, need_ya);
+            grow(&d_oc, &cap_oc, need_oc);
+            grow(&d_yb, &cap_yb, need_yb);
+
+            if (alloc_ok) {
+                std::vector<float> xpack(need_xp);
+                for (int32_t g = 0; g < ng; ++g) {
+                    for (int32_t t = 0; t < n; ++t) {
+                        std::memcpy(
+                            xpack.data() +
+                                (static_cast<int64_t>(g) * n + t) * group_in,
+                            bs->o.data() + static_cast<int64_t>(t) * qsr +
+                                static_cast<int64_t>(g) * group_in,
+                            static_cast<size_t>(group_in) * sizeof(float));
+                    }
+                }
+                std::vector<float> h_ya(static_cast<size_t>(ng) * need_ya);
+                cudaStream_t st = matvec_stream();
+                bool ok = cudaMemcpyAsync(d_xp, xpack.data(),
+                                          need_xp * sizeof(float),
+                                          cudaMemcpyHostToDevice, st) ==
+                          cudaSuccess;
+                for (int32_t g = 0; g < ng && ok; ++g) {
+                    ok = cuda::gemv_q5k_batched(
+                             reinterpret_cast<const cuda::BlockQ5K*>(
+                                 w.wo_a_groups[g]->device_ptr),
+                             d_xp + static_cast<int64_t>(g) * n * group_in,
+                             d_ya, group_out, group_in, n, st) == cudaSuccess &&
+                         cudaMemcpyAsync(
+                             h_ya.data() +
+                                 static_cast<int64_t>(g) * need_ya,
+                             d_ya, need_ya * sizeof(float),
+                             cudaMemcpyDeviceToHost, st) == cudaSuccess;
+                }
+                if (ok) ok = cudaStreamSynchronize(st) == cudaSuccess;
+                if (ok) {
+                    std::vector<float> oc(need_oc);
+                    for (int32_t g = 0; g < ng; ++g) {
+                        for (int32_t t = 0; t < n; ++t) {
+                            std::memcpy(
+                                oc.data() + static_cast<int64_t>(t) * no_out +
+                                    static_cast<int64_t>(g) * group_out,
+                                h_ya.data() +
+                                    static_cast<int64_t>(g) * need_ya +
+                                    static_cast<int64_t>(t) * group_out,
+                                static_cast<size_t>(group_out) * sizeof(float));
+                        }
+                    }
+                    ok = cudaMemcpyAsync(d_oc, oc.data(),
+                                         need_oc * sizeof(float),
+                                         cudaMemcpyHostToDevice, st) ==
+                         cudaSuccess;
+                    if (ok) {
+                        ok = cuda::gemv_q5k_batched(
+                                 reinterpret_cast<const cuda::BlockQ5K*>(
+                                     w.wo_b.gpu->device_ptr),
+                                 d_oc, d_yb, dim, no_out, n, st) ==
+                             cudaSuccess;
+                    }
+                    std::vector<float> h_yb(need_yb);
+                    if (ok) {
+                        ok = cudaMemcpyAsync(h_yb.data(), d_yb,
+                                             need_yb * sizeof(float),
+                                             cudaMemcpyDeviceToHost, st) ==
+                             cudaSuccess;
+                    }
+                    if (ok) ok = cudaStreamSynchronize(st) == cudaSuccess;
+                    if (ok) {
+                        for (int32_t t = 0; t < n; ++t) {
+                            std::memcpy(
+                                toks[t].out,
+                                h_yb.data() + static_cast<int64_t>(t) * dim,
+                                static_cast<size_t>(dim) * sizeof(float));
+                        }
+                        wo_batch_done = true;
+                    }
+                }
+            }
+        }
+    }
+    if (!wo_batch_done) {
+        for (int32_t t = 0; t < n; ++t) {
+            float* ot = bs->o.data() + static_cast<int64_t>(t) * qsr;
+            if (!attn_out_proj(w, p, ot, toks[t].ws, toks[t].out, _t_wo, error)) {
+                return false;
+            }
         }
     }
     attn_add(&block_profile().attn_wo_ms, _t_wo);
 
 
     // A/B：DSV41_ZERO_ATTN=1（与逐 token 路径一致）
-    if (std::getenv("DSV41_ZERO_ATTN") != nullptr) {
+    static const bool zero_attn =
+        (std::getenv("DSV41_ZERO_ATTN") != nullptr);
+    if (zero_attn) {
         for (int32_t t = 0; t < n; ++t) {
             for (int32_t i = 0; i < dim; ++i) toks[t].out[i] = 0.0f;
         }

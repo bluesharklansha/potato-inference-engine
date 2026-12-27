@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <sstream>
+#include <cstring>
 
 #include <cuda_runtime.h>
 
@@ -27,6 +28,19 @@ void ExpertResidentPool::shutdown() {
         pool_base_ptr_ = nullptr;
         pool_total_bytes_ = 0;
     }
+    // pinned 暂存环
+    for (int32_t i = 0; i < kStageN; ++i) {
+        if (stage_ev_[i] != nullptr) {
+            (void)cudaEventDestroy(static_cast<cudaEvent_t>(stage_ev_[i]));
+            stage_ev_[i] = nullptr;
+        }
+        if (stage_buf_[i] != nullptr) {
+            (void)cudaFreeHost(stage_buf_[i]);
+            stage_buf_[i] = nullptr;
+        }
+    }
+    stage_next_ = 0;
+    stage_failed_ = false;
     for (auto& s : slots_) {
         s.device_ptr = nullptr;
     }
@@ -498,8 +512,63 @@ const void* ExpertResidentPool::ensure_resident(int32_t layer,
             : ((load_stream_ != nullptr)
                    ? static_cast<cudaStream_t>(load_stream_)
                    : matvec_stream());
-    if (cudaMemcpyAsync(s.device_ptr, src, static_cast<size_t>(bytes),
-                        cudaMemcpyHostToDevice, _ld) != cudaSuccess) {
+    // ---- pinned 暂存环：pageable 源的 cudaMemcpyAsync 是同步的（~1.2 GB/s）----
+    //
+    // 先 host memcpy 到 pinned，再异步 H2D + event 记录。
+    // 4 槽轮转：复用前先等那条 event（上一次从该槽发出的 DMA 完成）。
+    bool h2d_ok = false;
+    if (std::getenv("DSV41_NO_PIN_STAGE") != nullptr) stage_failed_ = true;
+    if (!stage_failed_) {
+        if (stage_buf_[0] == nullptr) {
+            for (int32_t i = 0; i < kStageN; ++i) {
+                if (cudaHostAlloc(&stage_buf_[i],
+                                  static_cast<size_t>(cfg_.slot_bytes),
+                                  cudaHostAllocDefault) != cudaSuccess) {
+                    stage_failed_ = true;
+                    break;
+                }
+                cudaEvent_t ev = nullptr;
+                if (cudaEventCreate(&ev) != cudaSuccess) {
+                    stage_failed_ = true;
+                    break;
+                }
+                stage_ev_[i] = static_cast<void*>(ev);
+            }
+            if (stage_failed_) {
+                for (int32_t i = 0; i < kStageN; ++i) {
+                    if (stage_ev_[i] != nullptr) {
+                        (void)cudaEventDestroy(
+                            static_cast<cudaEvent_t>(stage_ev_[i]));
+                        stage_ev_[i] = nullptr;
+                    }
+                    if (stage_buf_[i] != nullptr) {
+                        (void)cudaFreeHost(stage_buf_[i]);
+                        stage_buf_[i] = nullptr;
+                    }
+                }
+            }
+        }
+        if (!stage_failed_) {
+            const int32_t si = stage_next_++ % kStageN;
+            if (stage_ev_[si] != nullptr) {
+                (void)cudaEventSynchronize(
+                    static_cast<cudaEvent_t>(stage_ev_[si]));
+            }
+            std::memcpy(stage_buf_[si], src, static_cast<size_t>(bytes));
+            if (cudaMemcpyAsync(s.device_ptr, stage_buf_[si],
+                                static_cast<size_t>(bytes),
+                                cudaMemcpyHostToDevice, _ld) == cudaSuccess &&
+                cudaEventRecord(static_cast<cudaEvent_t>(stage_ev_[si]), _ld) ==
+                    cudaSuccess) {
+                h2d_ok = true;
+            }
+        }
+    }
+    if (!h2d_ok) {
+        h2d_ok = cudaMemcpyAsync(s.device_ptr, src, static_cast<size_t>(bytes),
+                                 cudaMemcpyHostToDevice, _ld) == cudaSuccess;
+    }
+    if (!h2d_ok) {
         s.state = SlotState::Empty;
         if (error) *error = "ResidentPool: H2D 失败";
         return nullptr;

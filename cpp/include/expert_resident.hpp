@@ -327,6 +327,20 @@ private:
     bool yield_requested_ = false;
     bool prefetching_ = false;
 
+    // ---- pinned 暂存环（把 pageable mmap 的 H2D 变成真正的异步）----
+    //
+    // src 是 GGUF mmap（pageable）。对 pageable 源 cudaMemcpyAsync 实际是
+    // 同步的（驱动要先 stage 到内部缓冲）。实测 prefill n=200：
+    //   forward_multi_x 里 load 占 92%（26721 ms / 31.5 GB ≈ 1.2 GB/s）
+    //   而 PCIe 探测 card0 是 9.8 GB/s。
+    // 先用 host memcpy 拷到 pinned 暂存，再异步 H2D；4 槽轮转 + event
+    // 保证暂存不被下一次拷贝覆盖。
+    static const int32_t kStageN = 4;
+    void* stage_buf_[kStageN] = {};
+    void* stage_ev_[kStageN] = {};
+    int32_t stage_next_ = 0;
+    bool stage_failed_ = false;
+
     /// 预取阶段已搬入的 (layer -> 专家列表)，用于 finish_prefetch 判定命中
     std::unordered_map<int32_t, std::vector<int32_t>> prefetched_;
     /// 预取阶段对应的 token 序号（用于区分跨 token）

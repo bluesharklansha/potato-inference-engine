@@ -140,6 +140,12 @@ int main(int argc, char** argv) {
     if (const char* rg = std::getenv("DSV41_RESIDENT_GPU")) {
         p.resident_on_high_bw = false;
     }
+    // 流式专家是否拆到多卡（每卡一个 ExpertStream）。
+    // 卡0 已解锁 PCIe 3.0 x16（实测 ~5.6 GB/s），卡1 x8（~2.8 GB/s）。
+    // 关掉后流式专家只走 gpu_devices[0]，用来测「卡2 加/不加入流式专家」。
+    if (const char* sp = std::getenv("DSV41_EXPERT_SPLIT")) {
+        p.expert_split_across_gpus = (std::atoi(sp) != 0);
+    }
     // RAM 预热：DSV41_WARM_UP=1 时在 load 末尾把全部张量读进系统文件缓存
     if (const char* wu = std::getenv("DSV41_WARM_UP")) {
         p.warm_up_ram = (std::atoi(wu) != 0);

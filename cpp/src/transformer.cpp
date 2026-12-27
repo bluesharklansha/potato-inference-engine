@@ -1162,6 +1162,23 @@ bool Transformer::forward_prefill_batch(const int32_t* tokens, int32_t n,
         auto& bp = block_params_[static_cast<size_t>(l)];
         auto& lw = layers_[static_cast<size_t>(l)];
 
+        // ---- CED：decoder 层（l > L/2）prefill 只重放最后 n_win 个 token ----
+        //
+        // 官方 Tech Report §2.2 Causal Encoder-Decoder：
+        //   * decoder 层的**全局（压缩）KV** 由 H_{L/2} 投影而来（C_l = H_{L/2}·W_l），
+        //     对所有 prompt token 都便宜地得到
+        //   * **滑窗 SWA** 仍按层用自己的隐状态，所以用 "Decoder SWA Bounded Replay"：
+        //     只对最后 n_win 个 token 跑 decoder 层
+        //   * 于是 prefill 复杂度 O(N·L) -> O(N·L/2 + n_win·L/2)
+        // 边界：报告写的是 l > L/2（层 20 是边界层，仍全量跑，它是 kv_source）。
+        static const bool kNoCed = std::getenv("DSV41_NO_CED") != nullptr;  // A/B 对照用
+        const int32_t ced_half = p_.n_layers / 2;
+        int32_t ced_t0 = 0;
+        if (!kNoCed && l > ced_half) {
+            ced_t0 = std::max<int32_t>(0, n - p_.window_size);
+        }
+        const int32_t ced_nt = n - ced_t0;
+
         // 共享 index 表：先让 token 0 的工作区按本层参数 reserve，再取指针
         bws[0].reserve(bp);
         float* shared_index_k = bws[0].index_k_table.empty()
@@ -1386,7 +1403,7 @@ bool Transformer::forward_prefill_batch(const int32_t* tokens, int32_t n,
         std::vector<AttnCompressState> ab_cst(static_cast<size_t>(n));
 
         // ---- A) 逐 token：engram + attention 输入 ----
-        for (int32_t t = 0; t < n; ++t) {
+        for (int32_t t = ced_t0; t < n; ++t) {
             const int64_t pos = pos0 + t;
             auto& s = st[static_cast<size_t>(t)];
             if (kPfTrace) {
@@ -1482,9 +1499,9 @@ bool Transformer::forward_prefill_batch(const int32_t* tokens, int32_t n,
         if (kAttnBatch) {
             AttnBatchInputs bin;
             if (s1_ready) {
-                bin.qr = h_qr.data();
-                bin.q = h_q.data();
-                bin.kv = h_kv.data();
+                bin.qr = h_qr.data() + static_cast<int64_t>(ced_t0) * s1_nra;
+                bin.q = h_q.data() + static_cast<int64_t>(ced_t0) * s1_nrb;
+                bin.kv = h_kv.data() + static_cast<int64_t>(ced_t0) * s1_nrk;
             }
             // 预投影改由 bin 传，AttnParams 里的三个指针必须清空
             bp.attn.pre_qr = nullptr;
@@ -1492,7 +1509,8 @@ bool Transformer::forward_prefill_batch(const int32_t* tokens, int32_t n,
             bp.attn.pre_kv = nullptr;
             const auto _ta = std::chrono::steady_clock::now();
             const bool ok = attn_forward_batch(
-                lw.attn, bp.attn, ab_tok.data(), n, pos0,
+                lw.attn, bp.attn, ab_tok.data() + ced_t0, ced_nt,
+                pos0 + ced_t0,
                 &caches_[static_cast<size_t>(l)], bin, &attn_batch_ws_, &asub);
             block_profile().attn_ms +=
                 std::chrono::duration<double, std::milli>(
@@ -1505,7 +1523,7 @@ bool Transformer::forward_prefill_batch(const int32_t* tokens, int32_t n,
                 return false;
             }
             // 本层产出的 topk 供后续层复用（per-token 语义不变）
-            for (int32_t t = 0; t < n; ++t) {
+            for (int32_t t = ced_t0; t < n; ++t) {
                 auto& cst = ab_cst[static_cast<size_t>(t)];
                 if (cst.out_topk_width > 0) {
                     auto& w = bws[static_cast<size_t>(t)];
@@ -1514,7 +1532,7 @@ bool Transformer::forward_prefill_batch(const int32_t* tokens, int32_t n,
                 }
             }
         } else {
-            for (int32_t t = 0; t < n; ++t) {
+            for (int32_t t = ced_t0; t < n; ++t) {
                 auto& w = bws[static_cast<size_t>(t)];
                 // S1：挂上本 token 那一段预投影（未启用则 nullptr，走原路径）
                 if (s1_ready) {
@@ -1553,7 +1571,7 @@ bool Transformer::forward_prefill_batch(const int32_t* tokens, int32_t n,
         }
 
         // ---- C) 逐 token：hc_post(attn) + FFN 前半 -> MoE 输入 ----
-        for (int32_t t = 0; t < n; ++t) {
+        for (int32_t t = ced_t0; t < n; ++t) {
             auto& s = st[static_cast<size_t>(t)];
             std::string sub;
             auto& w = bws[static_cast<size_t>(t)];
@@ -1593,19 +1611,23 @@ bool Transformer::forward_prefill_batch(const int32_t* tokens, int32_t n,
                 // 打包成 [n][dim] 连续缓冲
                 std::vector<float> in_cat(static_cast<size_t>(n) * dim);
                 std::vector<float> out_cat(static_cast<size_t>(n) * dim, 0.0f);
-                for (int32_t t = 0; t < n; ++t) {
+                for (int32_t t = ced_t0; t < n; ++t) {
                     std::memcpy(
                         in_cat.data() + static_cast<int64_t>(t) * dim,
                         moe_in[static_cast<size_t>(t)].data(),
                         static_cast<size_t>(dim) * sizeof(float));
                 }
-                if (moe_forward_batch(lw.ffn, bp.ffn, in_cat.data(), dim, n,
-                                      &batch_ws, out_cat.data(), dim, &me,
-                                      /*include_shared=*/false)) {
+                if (moe_forward_batch(
+                        lw.ffn, bp.ffn,
+                        in_cat.data() + static_cast<int64_t>(ced_t0) * dim,
+                        dim, ced_nt, &batch_ws,
+                        out_cat.data() + static_cast<int64_t>(ced_t0) * dim,
+                        dim, &me,
+                        /*include_shared=*/false)) {
                     // 共享专家逐 token 由这里加，用**该 token 自己的** ffn_ws，
                     // 与单 token 路径完全同构。交给 moe_forward_batch 用共享
                     // batch_ws 做会挂死（实测 expert_forward 第一次调用就不返回）。
-                    for (int32_t t = 0; t < n; ++t) {
+                    for (int32_t t = ced_t0; t < n; ++t) {
                         auto& w = bws[static_cast<size_t>(t)];
                         std::memcpy(
                             w.sub_out.data(),
@@ -1679,7 +1701,7 @@ bool Transformer::forward_prefill_batch(const int32_t* tokens, int32_t n,
                     if (kMoEAb) {
                         double worst = 0.0;
                         int32_t worst_t = -1, worst_i = -1;
-                        for (int32_t t = 0; t < n; ++t) {
+                        for (int32_t t = ced_t0; t < n; ++t) {
                             MoeWorkspace tmp;
                             tmp.reserve(bp.ffn);
                             auto& src = bws[static_cast<size_t>(t)].ffn_ws;
@@ -1777,7 +1799,7 @@ bool Transformer::forward_prefill_batch(const int32_t* tokens, int32_t n,
                 }
             }
             if (!batch_done) {
-                for (int32_t t = 0; t < n; ++t) {
+                for (int32_t t = ced_t0; t < n; ++t) {
                     if (kPfTrace) {
                         std::fprintf(stderr,
                                      "[PF] layer %2d tok %d moe begin\n", l, t);
@@ -1807,7 +1829,7 @@ bool Transformer::forward_prefill_batch(const int32_t* tokens, int32_t n,
         }
 
         // ---- 后半段（逐 token）----
-        for (int32_t t = 0; t < n; ++t) {
+        for (int32_t t = ced_t0; t < n; ++t) {
             const int64_t pos = pos0 + t;
             auto& s = st[static_cast<size_t>(t)];
             std::string sub;
@@ -1873,6 +1895,31 @@ bool Transformer::forward_prefill_batch(const int32_t* tokens, int32_t n,
                          d2(&BlockProfile::attn_comp_ms),
                          d2(&BlockProfile::attn_core_ms),
                          d2(&BlockProfile::attn_wo_ms));
+            std::fflush(stderr);
+        }
+        // 逐层**全段**剖面（DSV41_PF_SEG=1）：把 moe 的构成也打出来。
+        // AFP 只打了 attention 的 8 段；n=200 时 attn 只占 ~20%，
+        // 剩下 80% 在 MoE / hc / norm 里，必须能看见它们才能继续优化。
+        static const bool kPfSeg =
+            std::getenv("DSV41_PF_SEG") != nullptr;
+        if (kPfSeg) {
+            const BlockProfile& a3 = block_profile();
+            auto d3 = [&](double BlockProfile::*f) { return a3.*f - _pf_bp0.*f; };
+            const double lms3 = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_layer).count();
+            std::fprintf(stderr,
+                         "[PFSEG] L%02d %8.1f ms n=%d | attn %7.1f moe %7.1f "
+                         "(route %.1f shared %.1f experts %.1f glue %.1f) "
+                         "hc_pre %.1f hc_post %.1f norm %.1f mix %.1f "
+                         "head %.1f engram %.1f\n",
+                         l, lms3, n, d3(&BlockProfile::attn_ms),
+                         d3(&BlockProfile::moe_ms), d3(&BlockProfile::moe_route_ms),
+                         d3(&BlockProfile::moe_shared_ms),
+                         d3(&BlockProfile::moe_experts_ms),
+                         d3(&BlockProfile::moe_glue_ms),
+                         d3(&BlockProfile::hc_pre_ms), d3(&BlockProfile::hc_post_ms),
+                         d3(&BlockProfile::norm_ms), d3(&BlockProfile::mix_ms),
+                         d3(&BlockProfile::head_ms), d3(&BlockProfile::engram_ms));
             std::fflush(stderr);
         }
         if (kPfTrace) {
@@ -2520,6 +2567,21 @@ bool Transformer::generate(const std::vector<int32_t>& prompt,
         if (g + 1 < n_generate) {
             if (!forward_token(next, pos, logits.data(), error)) return false;
             ++pos;
+        }
+    }
+
+    // ---- 常驻池统计（DSV41_POOL_STATS=1 时打印）----
+    //
+    // 用来算 decode 的专家命中率：moe.experts 占 515/861 ms（60%），
+    // 命中 ~0.19 ms/专家、未命中 ~4.7 ms/专家，所以命中率是第一手优化依据。
+    if (std::getenv("DSV41_POOL_STATS") != nullptr) {
+        std::fprintf(stderr, "[POOLSTATS] resident_:\n%s\n",
+                     resident_.describe().c_str());
+        for (size_t i = 0; i < resident_pools_.size(); ++i) {
+            if (resident_pools_[i]) {
+                std::fprintf(stderr, "[POOLSTATS] per-card pool %zu:\n%s\n", i,
+                             resident_pools_[i]->describe().c_str());
+            }
         }
     }
     return true;

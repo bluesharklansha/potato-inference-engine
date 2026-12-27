@@ -519,6 +519,49 @@ bool expert_forward(const ExpertWeights& e, const MoeParams& p,
 // ============================================================================
 namespace {
 
+/// gate_inp 的单行点积（BF16 权重）。
+///
+/// 算术必须与 linear.cpp matvec_quant 的 BF16 直通分支完全一致：
+/// cvtepu16_epi32 + slli32(16) 在寄存器里转 f32，2 路累加器、i 每次 +16、
+/// acc0+acc1 → lo+hi → hadd → hadd，标量尾巴 (u16<<16) 转 float 再乘加。
+inline float gate_dot_bf16(const uint16_t* DSV41_RESTRICT row,
+                           const float* DSV41_RESTRICT x, int32_t n) {
+    int32_t i = 0;
+    float acc = 0.0f;
+#ifdef DSV41_HAVE_AVX2
+    {
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        for (; i + 16 <= n; i += 16) {
+            const __m256i h0 = _mm256_cvtepu16_epi32(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + i)));
+            const __m256i h1 = _mm256_cvtepu16_epi32(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + i + 8)));
+            const __m256 r0 = _mm256_castsi256_ps(_mm256_slli_epi32(h0, 16));
+            const __m256 r1 = _mm256_castsi256_ps(_mm256_slli_epi32(h1, 16));
+            const __m256 x0 = _mm256_loadu_ps(x + i);
+            const __m256 x1 = _mm256_loadu_ps(x + i + 8);
+            acc0 = _mm256_fmadd_ps(r0, x0, acc0);
+            acc1 = _mm256_fmadd_ps(r1, x1, acc1);
+        }
+        acc0 = _mm256_add_ps(acc0, acc1);
+        __m128 lo = _mm256_castps256_ps128(acc0);
+        __m128 hi = _mm256_extractf128_ps(acc0, 1);
+        __m128 s4 = _mm_add_ps(lo, hi);
+        s4 = _mm_hadd_ps(s4, s4);
+        s4 = _mm_hadd_ps(s4, s4);
+        acc = _mm_cvtss_f32(s4);
+    }
+#endif
+    for (; i < n; ++i) {
+        const uint32_t bits = static_cast<uint32_t>(row[i]) << 16;
+        float r = 0.0f;
+        std::memcpy(&r, &bits, sizeof(r));
+        acc += r * x[i];
+    }
+    return acc;
+}
+
 /// gate_inp 的单行点积。
 ///
 /// 算术必须与 linear.cpp matvec_quant 的 F32 分支完全一致：
@@ -671,27 +714,23 @@ bool route_pin_enabled() {
     return on;
 }
 
-/// gate_inp 常驻副本。
-///
-/// 为什么要搬：这 314 MB 原本是 mmap 的文件页，归系统文件缓存管。
-/// 本机同时跑着 VMware / Resilio / 几个 harness 进程，233 GB 的模型
-/// 会把页缓存反复顶掉 —— 实测过一次「40 层预热扫略」花了 **166 秒**
-/// （≈2 MB/s），而页热时只要 **0.17 秒**，差三个数量级。
-/// 同一份字节拷进进程自己的堆缓冲（314 MB / 256 GB 内存，可以忽略），
-/// 就只受工作集管理，不会被文件缓存回收顺手丢掉。
+/// gate_inp 常驻副本（F32 type 0 / BF16 type 30）。
 ///
 /// 拷的是**完全相同的字节**，而且之后 matvec 读的仍然是同样的地址布局，
-/// 所以 384 个 logits 逐位不变。
-const float* gate_inp_resident(const QuantWeight& w) {
+/// 所以 384 个 logits 逐位不变。BF16 按 2 字节/元素拷（GSQ 的 gate_inp
+/// 是 384x5120 BF16，40 层 157 MB/token；拷进常驻缓冲避免被页缓存顶掉）。
+const uint8_t* gate_inp_resident(const QuantWeight& w) {
     const size_t n =
         static_cast<size_t>(w.n_in) * static_cast<size_t>(w.n_out);
+    const size_t elem = (w.type_id == 30) ? size_t{2} : size_t{4};
     // 小张量不值得搬（单测里常见 384x5120 以下的自造权重）
-    if (!route_pin_enabled() || w.type_id != 0 || n < (size_t{1} << 18)) {
+    if (!route_pin_enabled() || (w.type_id != 0 && w.type_id != 30) ||
+        n < (size_t{1} << 18)) {
         return nullptr;
     }
     struct Slot {
         const void* src = nullptr;
-        std::vector<float> buf;
+        std::vector<uint8_t> buf;
     };
     static constexpr int kMax = 160;
     static Slot slots[kMax];
@@ -706,11 +745,11 @@ const float* gate_inp_resident(const QuantWeight& w) {
     }
     if (used >= kMax) return nullptr;
     Slot& s = slots[used];
-    s.buf.resize(n);
-    std::memcpy(s.buf.data(), w.data, n * sizeof(float));
+    s.buf.resize(n * elem);
+    std::memcpy(s.buf.data(), w.data, n * elem);
     s.src = static_cast<const void*>(w.data);
     ++used;
-    bytes += static_cast<int64_t>(n * sizeof(float));
+    bytes += static_cast<int64_t>(n * elem);
     if (used <= 3 || used % 10 == 0) {
         std::fprintf(stderr,
                      "[ROUTE] gate_inp 常驻副本：%d 层，累计 %.1f MB\n", used,
@@ -721,13 +760,16 @@ const float* gate_inp_resident(const QuantWeight& w) {
 
 /// gate_inp 的 matvec（并行，逐位一致）。
 ///
-/// 只有 F32（type 0）走这里，其它类型/形状一律回 matvec_quant。
-/// 首次调用会与 matvec_quant 做一次逐位自检：万一日后 linear.cpp 的
-/// 算术被改动，这里会静默退回串行，而不是悄悄改掉模型输出。
+/// F32（type 0）与 BF16（type 30）走这里，其它类型/形状一律回
+/// matvec_quant。首次调用（按类型各一次）会与 matvec_quant 做一次
+/// 逐位自检：万一日后 linear.cpp 的算术被改动，这里会静默退回串行，
+/// 而不是悄悄改掉模型输出。
 bool gate_matvec_route(const QuantWeight& w, const float* x, float* y,
                        std::vector<float>* scratch) {
-    if (!route_mt_enabled() || w.type_id != 0 || w.n_in <= 0 || w.n_out <= 0 ||
-        (w.n_in & 15) != 0) {
+    const bool is_bf16 = (w.type_id == 30);
+    const bool is_f32 = (w.type_id == 0);
+    if (!route_mt_enabled() || (!is_f32 && !is_bf16) || w.n_in <= 0 ||
+        w.n_out <= 0 || (w.n_in & 15) != 0) {
         return matvec_quant(w, x, y, scratch);
     }
     RoutePool& pool = route_pool();
@@ -736,20 +778,35 @@ bool gate_matvec_route(const QuantWeight& w, const float* x, float* y,
     const int32_t n_out = static_cast<int32_t>(w.n_out);
     if (nt <= 1 || n_out < nt) return matvec_quant(w, x, y, scratch);
 
-    static int mode = 0;   // -1 串行 / 0 未定 / 1 并行
+    static int mode_f32 = 0;    // -1 串行 / 0 未定 / 1 并行
+    static int mode_bf16 = 0;
+    int& mode = is_bf16 ? mode_bf16 : mode_f32;
     if (mode < 0) return matvec_quant(w, x, y, scratch);
 
     const int32_t per = (n_out + nt - 1) / nt;
-    const float* base = reinterpret_cast<const float*>(w.data);
-    if (const float* res = gate_inp_resident(w)) base = res;
-    pool.run([&](int t) {
-        const int32_t o0 = static_cast<int32_t>(t) * per;
-        const int32_t o1 = std::min<int32_t>(n_out, o0 + per);
-        const float* row = base + static_cast<int64_t>(o0) * n_in;
-        for (int32_t o = o0; o < o1; ++o, row += n_in) {
-            y[o] = gate_dot_f32(row, x, n_in);
-        }
-    });
+    const uint8_t* base = w.data;
+    if (const uint8_t* res = gate_inp_resident(w)) base = res;
+    if (is_bf16) {
+        const uint16_t* b16 = reinterpret_cast<const uint16_t*>(base);
+        pool.run([&](int t) {
+            const int32_t o0 = static_cast<int32_t>(t) * per;
+            const int32_t o1 = std::min<int32_t>(n_out, o0 + per);
+            const uint16_t* row = b16 + static_cast<int64_t>(o0) * n_in;
+            for (int32_t o = o0; o < o1; ++o, row += n_in) {
+                y[o] = gate_dot_bf16(row, x, n_in);
+            }
+        });
+    } else {
+        const float* f32 = reinterpret_cast<const float*>(base);
+        pool.run([&](int t) {
+            const int32_t o0 = static_cast<int32_t>(t) * per;
+            const int32_t o1 = std::min<int32_t>(n_out, o0 + per);
+            const float* row = f32 + static_cast<int64_t>(o0) * n_in;
+            for (int32_t o = o0; o < o1; ++o, row += n_in) {
+                y[o] = gate_dot_f32(row, x, n_in);
+            }
+        });
+    }
     if (mode == 1) return true;
 
     std::vector<float> ref(static_cast<size_t>(n_out), 0.0f);
@@ -758,8 +815,8 @@ bool gate_matvec_route(const QuantWeight& w, const float* x, float* y,
         matvec_quant(w, x, ref.data(), &sc) &&
         std::memcmp(ref.data(), y, sizeof(float) * static_cast<size_t>(n_out)) == 0;
     mode = same ? 1 : -1;
-    std::fprintf(stderr, "[ROUTE] 并行 gate matvec 自检：%s（%d 线程）\n",
-                 same ? "逐位一致" : "不一致，退回串行", nt);
+    std::fprintf(stderr, "[ROUTE] 并行 gate matvec 自检（type=%s）：%s（%d 线程）\n",
+                 is_bf16 ? "BF16" : "F32", same ? "逐位一致" : "不一致，退回串行", nt);
     if (same) return true;
     return matvec_quant(w, x, y, scratch);
 }
@@ -1068,6 +1125,8 @@ bool moe_forward_batch(const MoeWeights& w, const MoeParams& p,
         std::fflush(stderr);
     }
 
+
+
     // ---- 按「被多少 token 命中」降序排任务：命中多的优先给 GPU ----
     //
     // 理由（用户方案）：专家一旦进了显存，算 N 次不再增加 PCIe 流量；
@@ -1096,7 +1155,133 @@ bool moe_forward_batch(const MoeWeights& w, const MoeParams& p,
         std::fflush(stderr);
     }
 
-    for (int32_t ti = 0; kEnableS2 && ti < n_gpu_tasks; ++ti) {
+    // ---- 相遇式分配（用户定的顺序：驻留卡 -> token 共用排序 -> GPU/CPU 相遇）----
+    //
+    //   * 任务表已按 n_tokens 降序（上面 stable_sort）——共用最多的在 head
+    //   * GPU 从 head 取：先看有没有卡已驻留该专家（peek），有就给那张卡；
+    //     都没有才按负载轮转
+    //   * CPU 从 tail 取（共用最少的）
+    //   * 两个游标相遇即停（谁快谁多拿）
+    //
+    // 用互斥锁保护头尾游标：fetch_add / fetch_sub 在边界上会交叠（同一任务
+    // 两边都拿到，或都跳过），任务数只有 8~14 个，锁的开销可忽略。
+    std::mutex meet_mu;
+    int32_t meet_head = 0;
+    int32_t meet_tail = plan.n_tasks() - 1;
+    auto take_head = [&]() -> int32_t {
+        std::lock_guard<std::mutex> lk(meet_mu);
+        if (meet_head > meet_tail) return -1;
+        return meet_head++;
+    };
+    auto take_tail = [&]() -> int32_t {
+        std::lock_guard<std::mutex> lk(meet_mu);
+        if (meet_head > meet_tail) return -1;
+        return meet_tail--;
+    };
+
+    // CPU lane 与 GPU **并发**：CPU 的结果先累加到 cpu_acc，
+    // 等 out 下载（覆盖式）完成后再加到 out_all。
+    std::vector<float> cpu_acc(static_cast<size_t>(n_tok) * out_stride, 0.0f);
+    std::atomic<int32_t> cpu_fail{0};
+    std::thread cpu_th;
+    if (kEnableS2 && n_cpu_tasks > 0) {
+        cpu_th = std::thread([&]() {
+            struct CpuLane {
+                MoeWorkspace ws;
+                std::vector<float> buf;
+            };
+            std::vector<CpuLane> lanes_cpu(static_cast<size_t>(n_cpu_tasks));
+            for (auto& lc : lanes_cpu) {
+                lc.ws.reserve(p);
+                lc.ws.force_cpu = true;   // 必须只用 CPU（否则和 GPU 段竞态）
+                lc.buf.assign(static_cast<size_t>(dim), 0.0f);
+            }
+            int32_t got = 0;
+            for (;;) {
+                if (got >= n_cpu_tasks) break;          // 配额上限
+                const int32_t ci = take_tail();          // 从尾部领
+                if (ci < 0) break;                       // 相遇
+                CpuLane& lc = lanes_cpu[static_cast<size_t>(got)];
+                ++got;
+                const UnionTask& task =
+                    plan.tasks[static_cast<size_t>(order[static_cast<size_t>(ci)])];
+                if (cpu_fail.load() != 0) break;
+                if (kTrace) {
+                    std::fprintf(stderr, "[PF] cpu task %d expert=%d n_tok=%d\n",
+                                 ci, task.expert, task.n_tokens());
+                    std::fflush(stderr);
+                }
+                ExpertWeights ew;
+                std::string e1;
+                if (!slice_expert(w, task.expert, &ew, &e1)) {
+                    ++cpu_fail;
+                    break;
+                }
+                for (int32_t m = 0; m < task.n_tokens(); ++m) {
+                    const int32_t tk = task.tokens[static_cast<size_t>(m)];
+                    const float* xt = x_all + static_cast<int64_t>(tk) * x_stride;
+                    std::string e2;
+                    if (!expert_forward(ew, p, xt, &lc.ws, lc.buf.data(), &e2)) {
+                        ++cpu_fail;
+                        break;
+                    }
+                    axpy_f32(cpu_acc.data() +
+                                 static_cast<int64_t>(tk) * out_stride,
+                             lc.buf.data(),
+                             task.weights[static_cast<size_t>(m)], dim);
+                }
+            }
+        });
+    }
+
+    // ---- 卡池容量比例的轮转序列 ----
+    //
+    // 未命中驻留时，原来按 ti % streams.size() 均分。但两张卡的池容量
+    // 可能差很多（实测卡0 1371 槽 / 卡1 314 槽 = 4.4 : 1）。均分会让小池
+    // 装不下本层分到的专家 -> 同层内互相驱逐、刚搬进来又要挪走。
+    // 这里按 total_slots() 的比例展开一个循环序列，分配时按序列取。
+    std::vector<size_t> card_rr;
+    {
+        const size_t ns = streams.size();
+        if (ns > 0) {
+            std::vector<int64_t> w(ns, 1);
+            int64_t tot = 0;
+            for (size_t si = 0; si < ns; ++si) {
+                const ExpertResidentPool* pl =
+                    streams[si] ? streams[si]->resident_pool() : nullptr;
+                int64_t c = (pl != nullptr) ? pl->total_slots() : 0;
+                if (c <= 0) c = 1;
+                w[si] = c;
+                tot += c;
+            }
+            int64_t nseq = std::min<int64_t>(tot, 2048);
+            if (nseq < static_cast<int64_t>(ns)) nseq = ns;
+            card_rr.reserve(static_cast<size_t>(nseq) + ns);
+            for (size_t si = 0; si < ns; ++si) {
+                int64_t cnt = w[si] * nseq / (tot > 0 ? tot : 1);
+                if (cnt < 1) cnt = 1;
+                for (int64_t k = 0; k < cnt; ++k) card_rr.push_back(si);
+            }
+            if (kTrace) {
+                std::fprintf(stderr, "[PF] 卡池比例轮转:");
+                for (size_t si = 0; si < ns; ++si) {
+                    int64_t c = 0;
+                    for (size_t q = 0; q < card_rr.size(); ++q) {
+                        if (card_rr[q] == si) ++c;
+                    }
+                    std::fprintf(stderr, " 卡%zu=%lld/%lld", si,
+                                 (long long)c, (long long)card_rr.size());
+                }
+                std::fprintf(stderr, "\n");
+                std::fflush(stderr);
+            }
+        }
+    }
+
+    for (;;) {
+        if (!kEnableS2) break;
+        const int32_t ti = take_head();
+        if (ti < 0) break;                 // 与 CPU 相遇
         const UnionTask& task = plan.tasks[static_cast<size_t>(order[static_cast<size_t>(ti)])];
         if (kTrace) {
             std::fprintf(stderr,
@@ -1131,9 +1316,15 @@ bool moe_forward_batch(const MoeWeights& w, const MoeParams& p,
             }
         }
         if (!resident_hit) {
-            si_buf = streams.empty()
+            // 按卡池容量比例轮转（不再是简单的 ti % streams.size()）。
+            //
+            // 依据：n=1024 时一层并集有 273 个专家，两张池的槽位是
+            // 卡0 1371 / 卡1 314（=104 个专家）。如果用 %2 均分，
+            // 卡1 会分到 136 个专家 = 409 槽 > 314 -> 同一层内就互相
+            // 驱逐、重传（这就是「专家复用了还被重传」的来源）。
+            si_buf = card_rr.empty()
                          ? 0
-                         : (static_cast<size_t>(ti) % streams.size());
+                         : card_rr[static_cast<size_t>(ti) % card_rr.size()];
         }
         ExpertStream* es = streams[si_buf];
         (void)cudaSetDevice(es->device());
@@ -1148,7 +1339,7 @@ bool moe_forward_batch(const MoeWeights& w, const MoeParams& p,
                          : std::string("forward_multi_x 失败");
             break;
         }
-        if (kTrace && (ti % 50 == 0 || ti + 1 == n_gpu_tasks)) {
+        if (kTrace && (ti % 50 == 0 || ti == plan.n_tasks() - 1)) {
             std::fprintf(stderr, "[PF] union task %d 完成\n", ti);
             std::fflush(stderr);
         }
@@ -1497,80 +1688,26 @@ bool moe_forward_batch(const MoeWeights& w, const MoeParams& p,
         std::fflush(stderr);
     }
 
-    // ---- CPU lane 执行它那一份任务（必须在 out 下载之后）----
+    // ---- CPU lane 结果并回：等下载（覆盖式）完成，再加 cpu_acc ----
     //
-    // 每个任务 = 一个专家 + 一批 (token, 路由权重)。
-    // 用独立的 workspace，避免和 GPU 那段共用 down_out 打架。
-    // 累加进 out_all 用的是 axpy（+=），所以必须排在步骤 5 的**覆盖式**
-    // cudaMemcpyAsync 之后，否则会被冲掉（原来就是这个 bug）。
-    if (kEnableS2 && n_cpu_tasks > 0) {
-        // **每个 CPU 任务一套 workspace**。
-        //
-        // 原来所有 CPU 线程共用一个 cpu_ws（down_out / row_buf /
-        // stream_scratch 都在里面）。任务数=1 时看不出来；一旦给 2 个任务
-        // （真 3/4 lane），两个线程并发写同一块缓冲 —— 实测直接挂死：
-        // 40 层 0 层完成、GPU 利用率 2%、温度 33°C。
-        struct CpuLane {
-            MoeWorkspace ws;
-            std::vector<float> buf;
-        };
-        std::vector<CpuLane> lanes_cpu(static_cast<size_t>(n_cpu_tasks));
-        for (auto& lc : lanes_cpu) {
-            lc.ws.reserve(p);
-            // CPU lane 必须**只**用 CPU：否则 expert_forward 会走
-            // gpu_swiglu_ffn → matvec_stream()，与主线程共用同一条流和
-            // 同一个常驻池，产生竞态（结果不可复现）。
-            lc.ws.force_cpu = true;
-            lc.buf.assign(static_cast<size_t>(dim), 0.0f);
+    // CPU lane 现在与 GPU **并发**（相遇式分配：GPU 从 head 取、CPU 从 tail 取）。
+    // 因为步骤 5 的 out 下载是覆盖式的，CPU 不能直接写 out_all，所以先累加到
+    // cpu_acc，这里再加回去。
+    if (cpu_th.joinable()) cpu_th.join();
+    if (cpu_fail.load() != 0) {
+        if (error) *error = "batch: CPU lane 专家计算失败";
+        return false;
+    }
+    for (int32_t tk = 0; tk < n_tok; ++tk) {
+        const int64_t off = static_cast<int64_t>(tk) * out_stride;
+        for (int32_t i = 0; i < dim; ++i) {
+            out_all[off + i] += cpu_acc[static_cast<size_t>(off) +
+                                        static_cast<size_t>(i)];
         }
-        // 串行执行 CPU 任务。
-        //
-        // 试过每个任务一个线程并发（真 2 条 CPU lane）：实测直接挂死
-        // ——40 层 0 层完成、GPU 利用率 2%、温度 33°C，日志停在第 2 个任务。
-        // par_matvec 内部用的是 thread_local 缓冲、没有共享池，所以不是它的锁；
-        // 但两个任务并发时每个内部再开 8 线程（2 x 8 x 2 张量），这个环境下
-        // 就是不回来。改成串行：每个任务内部仍是 8 线程，CPU 照样吃满，
-        // 而且彻底消除 workspace 竞争。
-        std::atomic<int32_t> cpu_fail{0};
-        for (int32_t ci = n_gpu_tasks; ci < plan.n_tasks(); ++ci) {
-            const int32_t slot = ci - n_gpu_tasks;
-            CpuLane& lc = lanes_cpu[static_cast<size_t>(slot)];
-            const UnionTask& task =
-                plan.tasks[static_cast<size_t>(order[static_cast<size_t>(ci)])];
-            if (cpu_fail.load() != 0) break;
-            if (kTrace) {
-                std::fprintf(stderr, "[PF] cpu task %d expert=%d n_tok=%d\n", ci,
-                             task.expert, task.n_tokens());
-                std::fflush(stderr);
-            }
-            ExpertWeights ew;
-            std::string e1;
-            if (!slice_expert(w, task.expert, &ew, &e1)) {
-                ++cpu_fail;
-                break;
-            }
-            for (int32_t m = 0; m < task.n_tokens(); ++m) {
-                const int32_t tk = task.tokens[static_cast<size_t>(m)];
-                const float* xt = x_all + static_cast<int64_t>(tk) * x_stride;
-                std::string e2;
-                if (!expert_forward(ew, p, xt, &lc.ws, lc.buf.data(), &e2)) {
-                    ++cpu_fail;
-                    break;
-                }
-                axpy_f32(out_all + static_cast<int64_t>(tk) * out_stride,
-                         lc.buf.data(),
-                         task.weights[static_cast<size_t>(m)], dim);
-            }
-        }
-        if (cpu_fail.load() != 0) {
-            if (error) *error = "batch: CPU lane 专家计算失败";
-            return false;
-        }
-        if (kTrace) {
-            std::fprintf(stderr, "[PF] cpu lane 完成 %d 个任务（在 out 下载之后）\n",
-                         n_cpu_tasks);
-            std::fflush(stderr);
-        }
+    }
+    if (kTrace && n_cpu_tasks > 0) {
+        std::fprintf(stderr, "[PF] cpu lane 完成（并回 out_all）\n");
+        std::fflush(stderr);
     }
 
     // 逐 token 比较（放在 D2H 下载和 CPU lane 累加之后，才是有效比较）：
@@ -2002,6 +2139,33 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
         //   CPU lane pull 大小 = DSV41_PULL_CPU（默认 1，随时可退）
         std::atomic<int32_t> next_expert{0};
 
+        // ---- 先看驻留卡：哪个专家已经在某张卡的池里 -> 优先派给那张卡 ----
+        //
+        // 之前是纯「谁先抢到谁算」，不看池。同一个专家可能被两张卡各加载一份；
+        // 实测常驻池总命中率只有 21%（卡0 35.6%、卡1 5.8%）。
+        // 这里只做一次 peek（不搬运），命中的就预留给对应卡的 lane 直接算。
+        std::vector<int32_t> prefer(static_cast<size_t>(p.n_used), -1);
+        for (int32_t k = 0; k < p.n_used; ++k) {
+            const int32_t eid = r.experts[static_cast<size_t>(k)];
+            for (int32_t si = 0; si < n_streams; ++si) {
+                ExpertStream* s2 = ws->expert_streams[static_cast<size_t>(si)];
+                if (s2 == nullptr || !s2->ready()) continue;
+                ExpertResidentPool* pl = s2->resident_pool();
+                if (pl == nullptr) continue;
+                if (pl->peek(ws->last_layer, eid, 0) != nullptr) {
+                    prefer[static_cast<size_t>(k)] = si;
+                    break;
+                }
+            }
+        }
+        std::vector<std::vector<int32_t>> reserved(static_cast<size_t>(n_streams));
+        for (int32_t k = 0; k < p.n_used; ++k) {
+            const int32_t si = prefer[static_cast<size_t>(k)];
+            if (si >= 0 && si < n_streams) {
+                reserved[static_cast<size_t>(si)].push_back(k);
+            }
+        }
+
         // ---- 发起投机预取：预测 L+1 层 ----
         //
         // 此刻 L 层的专家刚开始进卡，拷贝引擎随后就进入空闲段（实测占空比
@@ -2119,13 +2283,25 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                 //   - 内部做双缓冲预取，H2D 与计算重叠
                 //   - 内部按路由权重累加到 lane.out
                 bool bret = true;
+                bool first_round = true;
                 while (true) {
                     lane.eids.clear();
                     lane.wws.clear();
                     lane.eks.clear();
+                    // 第一轮先拿「驻留卡就是本 lane」的任务（不参与争抢）
+                    if (first_round) {
+                        first_round = false;
+                        for (int32_t kk : reserved[static_cast<size_t>(i)]) {
+                            lane.eids.push_back(r.experts[static_cast<size_t>(kk)]);
+                            lane.wws.push_back(r.weights[static_cast<size_t>(kk)]);
+                            lane.eks.push_back(kk);
+                        }
+                    }
                     while (static_cast<int32_t>(lane.eids.size()) < kPullGpu) {
                         const int32_t k = next_expert.fetch_add(1);
                         if (k >= p.n_used) break;
+                        // 驻留任务已经预留给对应的卡，别的 lane 不抢
+                        if (prefer[static_cast<size_t>(k)] >= 0) continue;
                         lane.eids.push_back(r.experts[static_cast<size_t>(k)]);
                         lane.wws.push_back(r.weights[static_cast<size_t>(k)]);
                         lane.eks.push_back(k);
@@ -2227,6 +2403,11 @@ bool moe_forward_token(const MoeWeights& w, const MoeParams& p,
                             // 领到越界：把名额还回去，别让 cpu_taken 虚高
                             (void)cpu_taken.fetch_sub(1, std::memory_order_relaxed);
                             break;
+                        }
+                        if (prefer[static_cast<size_t>(k)] >= 0) {
+                            // 驻留任务留给对应的卡：把名额退回去，继续领下一个
+                            (void)cpu_taken.fetch_sub(1, std::memory_order_relaxed);
+                            continue;
                         }
                         lane.eids.push_back(r.experts[static_cast<size_t>(k)]);
                         lane.wws.push_back(r.weights[static_cast<size_t>(k)]);

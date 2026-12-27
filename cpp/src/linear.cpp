@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 // linear.cpp
 // ============================================================================
 #include "simd.hpp"
@@ -137,8 +137,14 @@ bool matvec_quant(const QuantWeight& w, const float* x, float* y,
     // 逐行 memcpy 到 scratch 再读回来是纯浪费。
     // 子 Agent 实测：384 行 x 5120 float = 7.86 MB 无效内存流量，占 0.6 ms/层。
     //
-    // 非 F32 仍然走 scratch 反量化。
+    // BF16（type 30）同理：bf16 -> f32 就是 (u16 << 16)，纯位操作、无舍入，
+    // 可以在寄存器里就地转完直接进点积。原来先 dequant_bf16（标量循环）写
+    // scratch 再读回点积，等于每行多出 2 倍的 float 流量。
+    // 与「dequant 到 scratch 再点积」逐位一致（同样的转换位、同样的 FMA 顺序）。
+    //
+    // 其它非 F32/BF16 类型仍然走 scratch 反量化。
     const bool direct_f32 = (w.type_id == 0);
+    const bool direct_bf16 = (w.type_id == 30);
 
 #ifdef DSV41_HAVE_AVX2
     // 4 路累加器 + FMA。
@@ -155,9 +161,13 @@ bool matvec_quant(const QuantWeight& w, const float* x, float* y,
 
     for (int64_t o = 0; o < w.n_out; ++o) {
         const float* row = nullptr;
+        const uint16_t* row_bf16 = nullptr;
         if (direct_f32) {
             row = reinterpret_cast<const float*>(w.data) +
                   static_cast<int64_t>(o) * n_in;
+        } else if (direct_bf16) {
+            row_bf16 = reinterpret_cast<const uint16_t*>(w.data) +
+                       static_cast<int64_t>(o) * n_in;
         } else {
             if (!dequant_row(w, o, scratch->data())) return false;
             row = scratch->data();
@@ -166,7 +176,31 @@ bool matvec_quant(const QuantWeight& w, const float* x, float* y,
         float acc = 0.0f;
         int32_t i = 0;
 #ifdef DSV41_HAVE_AVX2
-        {
+        if (direct_bf16) {
+            // 与下面的 float 分支同构，只是权重从 bf16 就地转成 f32：
+            //   (uint32_t)h << 16 与 dequant_bf16 逐位相同。
+            __m256 acc0 = _mm256_setzero_ps();
+            __m256 acc1 = _mm256_setzero_ps();
+            for (; i + 16 <= n_in; i += 16) {
+                const __m256i h0 = _mm256_cvtepu16_epi32(_mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(row_bf16 + i)));
+                const __m256i h1 = _mm256_cvtepu16_epi32(_mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(row_bf16 + i + 8)));
+                const __m256 r0 = _mm256_castsi256_ps(_mm256_slli_epi32(h0, 16));
+                const __m256 r1 = _mm256_castsi256_ps(_mm256_slli_epi32(h1, 16));
+                const __m256 x0 = _mm256_loadu_ps(x + i);
+                const __m256 x1 = _mm256_loadu_ps(x + i + 8);
+                acc0 = _mm256_fmadd_ps(r0, x0, acc0);
+                acc1 = _mm256_fmadd_ps(r1, x1, acc1);
+            }
+            acc0 = _mm256_add_ps(acc0, acc1);
+            __m128 lo = _mm256_castps256_ps128(acc0);
+            __m128 hi = _mm256_extractf128_ps(acc0, 1);
+            __m128 s4 = _mm_add_ps(lo, hi);
+            s4 = _mm_hadd_ps(s4, s4);
+            s4 = _mm_hadd_ps(s4, s4);
+            acc = _mm_cvtss_f32(s4);
+        } else {
             __m256 acc0 = _mm256_setzero_ps();
             __m256 acc1 = _mm256_setzero_ps();
             for (; i + 16 <= n_in; i += 16) {
@@ -187,8 +221,17 @@ bool matvec_quant(const QuantWeight& w, const float* x, float* y,
             acc = _mm_cvtss_f32(s4);
         }
 #endif
-        for (; i < n_in; ++i) {
-            acc += row[i] * x[i];
+        if (direct_bf16) {
+            for (; i < n_in; ++i) {
+                const uint32_t bits = static_cast<uint32_t>(row_bf16[i]) << 16;
+                float r = 0.0f;
+                std::memcpy(&r, &bits, sizeof(r));
+                acc += r * x[i];
+            }
+        } else {
+            for (; i < n_in; ++i) {
+                acc += row[i] * x[i];
+            }
         }
         y[o] = acc;
     }

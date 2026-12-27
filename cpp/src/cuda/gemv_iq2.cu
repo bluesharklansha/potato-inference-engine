@@ -147,14 +147,18 @@ __global__ void gemv_iq2_xxs_warp_kernel(const BlockIQ2XXS* __restrict__ w,
 
         const float* xg = x + static_cast<int64_t>(bi) * kIQ2XXSBlockElems +
                           lane * 8;
-        const int32_t g0 = __ldg(&kIQ2XXSGridCuda[gi][0]);
-        const int32_t g1 = __ldg(&kIQ2XXSGridCuda[gi][1]);
-        const int32_t g2 = __ldg(&kIQ2XXSGridCuda[gi][2]);
-        const int32_t g3 = __ldg(&kIQ2XXSGridCuda[gi][3]);
-        const int32_t g4 = __ldg(&kIQ2XXSGridCuda[gi][4]);
-        const int32_t g5 = __ldg(&kIQ2XXSGridCuda[gi][5]);
-        const int32_t g6 = __ldg(&kIQ2XXSGridCuda[gi][6]);
-        const int32_t g7 = __ldg(&kIQ2XXSGridCuda[gi][7]);
+        // 8 字节网格一次 64-bit 载入（kIQ2XXSGridCuda alignas(16)，
+        // 行 8B 对齐）；原来 8 次 1 字节 __ldg，数值/乘加顺序不变。
+        const uint64_t g64 = __ldg(reinterpret_cast<const uint64_t*>(
+            &kIQ2XXSGridCuda[gi][0]));
+        const int32_t g0 = static_cast<int32_t>(static_cast<uint8_t>(g64 >> 0));
+        const int32_t g1 = static_cast<int32_t>(static_cast<uint8_t>(g64 >> 8));
+        const int32_t g2 = static_cast<int32_t>(static_cast<uint8_t>(g64 >> 16));
+        const int32_t g3 = static_cast<int32_t>(static_cast<uint8_t>(g64 >> 24));
+        const int32_t g4 = static_cast<int32_t>(static_cast<uint8_t>(g64 >> 32));
+        const int32_t g5 = static_cast<int32_t>(static_cast<uint8_t>(g64 >> 40));
+        const int32_t g6 = static_cast<int32_t>(static_cast<uint8_t>(g64 >> 48));
+        const int32_t g7 = static_cast<int32_t>(static_cast<uint8_t>(g64 >> 56));
 
         // 符号是精确的 ±1，先乘再乘 db 与 db*grid*sign 逐位相同
         a0 = fmaf(db * static_cast<float>(g0) *

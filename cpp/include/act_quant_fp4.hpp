@@ -17,11 +17,20 @@
 // e2m1 的 16 个取值：{0, .5, 1, 1.5, 2, 3, 4, 6} 及其负数。
 // 项目已有 kvalues_fp4[16] = {0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12}
 // 即上述值 × 2，使用时除以 2。
+//
+// AVX2 路径：block%8==0 且块内全有限时 8 路一次算完 amax / clamp / e2m1
+// 舍入 / 乘 s。e2m1 的「最近可表示值，平局取较小绝对值」（标量 quant_e2m1
+// 用严格 < 的循环）等价于按中点 0.25/0.75/1.25/1.75/2.5/3.5/5.0 严格大于
+// 才升级；全部逐位一致（探针 ops_probe_fp4：1M + 边界 bad=0）。
 
 #pragma once
 
 #include <cmath>
 #include <cstdint>
+
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 
 #include "fp8.hpp"
 
@@ -53,6 +62,71 @@ inline float quant_e2m1(float v) {
     return (v < 0.0f) ? -best : best;
 }
 
+inline void fp4_scalar_block(float* p, int32_t block, bool e8m0_scale) {
+    constexpr float kFp4Max = 6.0f;
+    constexpr float kAminE4M3 = 6.0f * (1.0f / 512.0f);
+    const float kAmin = e8m0_scale ? 6.0f * std::ldexp(1.0f, -126)
+                                   : kAminE4M3;
+    float amax = 0.0f;
+    for (int32_t i = 0; i < block; ++i) {
+        const float v = std::fabs(p[i]);
+        if (v > amax) amax = v;
+    }
+    if (amax < kAmin) amax = kAmin;
+    const float s_raw = amax / kFp4Max;
+    float s;
+    if (e8m0_scale) {
+        s = std::exp2(std::ceil(std::log2(s_raw)));
+    } else {
+        s = e4m3_to_f32(f32_to_e4m3(s_raw));
+    }
+    if (s == 0.0f) return;
+    const float inv_s = 1.0f / s;
+    for (int32_t i = 0; i < block; ++i) {
+        float q = p[i] * inv_s;
+        if (q > kFp4Max) q = kFp4Max;
+        if (q < -kFp4Max) q = -kFp4Max;
+        p[i] = quant_e2m1(q) * s;
+    }
+}
+
+#ifdef __AVX2__
+
+inline float hmax_ps_fp4(__m256 v) {
+    __m128 m = _mm_max_ps(_mm256_castps256_ps128(v),
+                          _mm256_extractf128_ps(v, 1));
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+    return _mm_cvtss_f32(m);
+}
+
+/// 8 个已 clamp 到 [-6,6]、有限的 q -> quant_e2m1(q)（逐位等价标量）。
+inline __m256 e2m1_qdq_vec(__m256 q) {
+    const __m256 a = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), q);
+    __m256 v = _mm256_setzero_ps();
+    // 中点严格大于才升级（平局取较小绝对值，与标量严格 < 循环一致）
+    v = _mm256_blendv_ps(v, _mm256_set1_ps(0.5f),
+                         _mm256_cmp_ps(a, _mm256_set1_ps(0.25f), _CMP_GT_OQ));
+    v = _mm256_blendv_ps(v, _mm256_set1_ps(1.0f),
+                         _mm256_cmp_ps(a, _mm256_set1_ps(0.75f), _CMP_GT_OQ));
+    v = _mm256_blendv_ps(v, _mm256_set1_ps(1.5f),
+                         _mm256_cmp_ps(a, _mm256_set1_ps(1.25f), _CMP_GT_OQ));
+    v = _mm256_blendv_ps(v, _mm256_set1_ps(2.0f),
+                         _mm256_cmp_ps(a, _mm256_set1_ps(1.75f), _CMP_GT_OQ));
+    v = _mm256_blendv_ps(v, _mm256_set1_ps(3.0f),
+                         _mm256_cmp_ps(a, _mm256_set1_ps(2.5f), _CMP_GT_OQ));
+    v = _mm256_blendv_ps(v, _mm256_set1_ps(4.0f),
+                         _mm256_cmp_ps(a, _mm256_set1_ps(3.5f), _CMP_GT_OQ));
+    v = _mm256_blendv_ps(v, _mm256_set1_ps(6.0f),
+                         _mm256_cmp_ps(a, _mm256_set1_ps(5.0f), _CMP_GT_OQ));
+    // 标量：(v < 0) ? -best : best；q=-0 走 else（+0），q<0 且舍入为 0 得 -0
+    const __m256 neg = _mm256_cmp_ps(q, _mm256_setzero_ps(), _CMP_LT_OQ);
+    const __m256 nv = _mm256_xor_ps(v, _mm256_set1_ps(-0.0f));
+    return _mm256_blendv_ps(v, nv, neg);
+}
+
+#endif  // __AVX2__
+
 }  // namespace detail
 
 /// 把 x[i] 按 block 量化到 e2m1 再反量化，原地写回。
@@ -70,36 +144,54 @@ inline void fp4_quant_dequant_inplace(float* x, int32_t n, int32_t block,
                             ? 6.0f * std::ldexp(1.0f, -126)
                             : kAminE4M3;
 
+#ifdef __AVX2__
+    if ((block & 7) == 0) {
+        const __m256 vinf = _mm256_set1_ps(INFINITY);
+        const __m256 vabs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+        for (int32_t base = 0; base + block <= n; base += block) {
+            float* p = x + base;
+            __m256 vmax = _mm256_setzero_ps();
+            int bad = 0;
+            for (int32_t i = 0; i < block; i += 8) {
+                const __m256 v = _mm256_loadu_ps(p + i);
+                const __m256 av = _mm256_and_ps(v, vabs);
+                vmax = _mm256_max_ps(vmax, av);
+                bad |= _mm256_movemask_ps(
+                    _mm256_cmp_ps(av, vinf, _CMP_NLT_UQ));
+            }
+            if (bad != 0) {
+                detail::fp4_scalar_block(p, block, e8m0_scale);
+                continue;
+            }
+            float amax = detail::hmax_ps_fp4(vmax);
+            if (amax < kAmin) amax = kAmin;
+            const float s_raw = amax / kFp4Max;
+            float s;
+            if (e8m0_scale) {
+                s = std::exp2(std::ceil(std::log2(s_raw)));
+            } else {
+                s = e4m3_to_f32(f32_to_e4m3(s_raw));
+            }
+            if (s == 0.0f) continue;
+            const float inv_s = 1.0f / s;
+            const __m256 vinv = _mm256_set1_ps(inv_s);
+            const __m256 vs = _mm256_set1_ps(s);
+            const __m256 vhi = _mm256_set1_ps(kFp4Max);
+            const __m256 vlo = _mm256_set1_ps(-kFp4Max);
+            for (int32_t i = 0; i < block; i += 8) {
+                __m256 q = _mm256_mul_ps(_mm256_loadu_ps(p + i), vinv);
+                q = _mm256_max_ps(q, vlo);
+                q = _mm256_min_ps(q, vhi);
+                const __m256 dq = detail::e2m1_qdq_vec(q);
+                _mm256_storeu_ps(p + i, _mm256_mul_ps(dq, vs));
+            }
+        }
+        return;
+    }
+#endif
+
     for (int32_t base = 0; base + block <= n; base += block) {
-        float* p = x + base;
-
-        float amax = 0.0f;
-        for (int32_t i = 0; i < block; ++i) {
-            const float v = std::fabs(p[i]);
-            if (v > amax) amax = v;
-        }
-        if (amax < kAmin) amax = kAmin;
-
-        // scale 的分支（kernel.py:160-166）
-        const float s_raw = amax / kFp4Max;
-        float s;
-        if (e8m0_scale) {
-            // e8m0 = 2 的幂，向上取整（fast_round_scale）
-            s = std::exp2(std::ceil(std::log2(s_raw)));
-        } else {
-            // e4m3：scale 本身也量化到 e4m3
-            s = e4m3_to_f32(f32_to_e4m3(s_raw));
-        }
-        if (s == 0.0f) continue;
-        const float inv_s = 1.0f / s;
-
-        for (int32_t i = 0; i < block; ++i) {
-            float q = p[i] * inv_s;
-            if (q > kFp4Max) q = kFp4Max;
-            if (q < -kFp4Max) q = -kFp4Max;
-            // 量化到 e2m1 再反量化：模拟官方 inplace 路径
-            p[i] = detail::quant_e2m1(q) * s;
-        }
+        detail::fp4_scalar_block(x + base, block, e8m0_scale);
     }
 }
 

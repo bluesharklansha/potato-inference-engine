@@ -4,9 +4,24 @@
 #include "csa2.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <vector>
 #include <cmath>
 #include <limits>
 #include <numeric>
+
+#if defined(_MSC_VER) || defined(__x86_64__)
+#include <immintrin.h>
+#define CSA2_PAUSE() _mm_pause()
+#else
+#define CSA2_PAUSE() ((void)0)
+#endif
 
 namespace dsv41 {
 
@@ -19,88 +34,223 @@ constexpr float kNegHuge = -1e30f;
 
 }  // namespace
 
+
+namespace {
+
+/// 稀疏 attention 的线程数（DSV41_ATTN_THREADS 可覆盖）。
+int attn_threads() {
+    static const int k = [] {
+        const char* v = std::getenv("DSV41_ATTN_THREADS");
+        int n = (v != nullptr) ? std::atoi(v) : 0;
+        if (n <= 0) n = static_cast<int>(std::thread::hardware_concurrency());
+        if (n > 32) n = 32;
+        if (n < 1) n = 1;
+        return n;
+    }();
+    return k;
+}
+
+/// 注意力在线 softmax 更新（沿 d 向量化，逐位保持：先 mul 后 add，不用 FMA）
+inline void attn_rescale_axpy(float* oh, const float* kvt, float sc, float w,
+                              int32_t head_dim) {
+    int32_t d = 0;
+#if defined(__AVX2__)
+    const __m256 vsc = _mm256_set1_ps(sc);
+    const __m256 vw = _mm256_set1_ps(w);
+    for (; d + 8 <= head_dim; d += 8) {
+        const __m256 vo = _mm256_loadu_ps(oh + d);
+        const __m256 vk = _mm256_loadu_ps(kvt + d);
+        _mm256_storeu_ps(
+            oh + d,
+            _mm256_add_ps(_mm256_mul_ps(vo, vsc), _mm256_mul_ps(vw, vk)));
+    }
+#endif
+    for (; d < head_dim; ++d) oh[d] = oh[d] * sc + w * kvt[d];
+}
+
+inline void attn_scale(float* oh, float inv, int32_t head_dim) {
+    int32_t d = 0;
+#if defined(__AVX2__)
+    const __m256 vi = _mm256_set1_ps(inv);
+    for (; d + 8 <= head_dim; d += 8) {
+        _mm256_storeu_ps(oh + d, _mm256_mul_ps(_mm256_loadu_ps(oh + d), vi));
+    }
+#endif
+    for (; d < head_dim; ++d) oh[d] *= inv;
+}
+
+/// 常驻线程池（按 (query, head) 任务动态领取）。
+///
+/// 为什么不用「每次调用 spawn N 个 std::thread」：
+///   7ae95a9 版本每层调一次 → 每 token 40 次 x 31 线程创建，实测 decode
+///   attn.core 13.5 ms → 230 ms（纯创建/回收开销）。线程池只在首次调用时
+///   建 n-1 个 worker，之后用原子计数器派任务。
+///
+/// 正确性：每个任务 (m,h) 的算术与串行完全一致（同一函数体按任务拆），
+/// 任务之间独立，领取顺序不影响结果。
+class AttnPool {
+public:
+    static AttnPool& instance() {
+        // 故意 new 不释放：worker 线程是 joinable 的，静态析构会 terminate；
+        // 也与 RoutePool 的做法一致。
+        static AttnPool* p = new AttnPool();
+        return *p;
+    }
+
+    void parallel_for(int64_t n,
+                      const std::function<void(int64_t, int64_t)>& fn) {
+        const int nt = attn_threads();
+        if (nt <= 1 || n < 64) {
+            fn(int64_t(0), n);
+            return;
+        }
+        ensure_started(nt);
+        const int32_t total = static_cast<int32_t>(n);
+        job_ = &fn;
+        n_ = total;
+        next_.store(0, std::memory_order_relaxed);
+        done_.store(0, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            gen_.fetch_add(1, std::memory_order_release);
+        }
+        cv_.notify_all();
+        work();
+        for (;;) {
+            if (done_.load(std::memory_order_acquire) >= n_workers_ - 1) break;
+            CSA2_PAUSE();
+        }
+        job_ = nullptr;
+    }
+
+private:
+    void ensure_started(int nt) {
+        if (started_) return;
+        n_workers_ = nt;
+        workers_.reserve(static_cast<size_t>(nt - 1));
+        for (int32_t i = 1; i < nt; ++i) {
+            workers_.emplace_back([this]() { worker(); });
+        }
+        started_ = true;
+    }
+
+    void work() {
+        for (;;) {
+            const int32_t i = next_.fetch_add(1, std::memory_order_relaxed);
+            if (i >= n_) break;
+            (*job_)(i, i + 1);
+        }
+    }
+
+    void worker() {
+        uint64_t seen = 0;
+        for (;;) {
+            bool changed = false;
+            for (int32_t k = 0; k < 40000; ++k) {
+                if (gen_.load(std::memory_order_acquire) != seen) {
+                    changed = true;
+                    break;
+                }
+                CSA2_PAUSE();
+            }
+            if (!changed) {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() {
+                    return gen_.load(std::memory_order_acquire) != seen;
+                });
+            }
+            seen = gen_.load(std::memory_order_acquire);
+            work();
+            done_.fetch_add(1, std::memory_order_release);
+        }
+    }
+
+    AttnPool() = default;
+    AttnPool(const AttnPool&) = delete;
+    AttnPool& operator=(const AttnPool&) = delete;
+
+    bool started_ = false;
+    int32_t n_workers_ = 1;
+    const std::function<void(int64_t, int64_t)>* job_ = nullptr;
+    int32_t n_ = 0;
+    std::atomic<int32_t> next_{0};
+    std::atomic<int32_t> done_{0};
+    std::atomic<uint64_t> gen_{0};
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::vector<std::thread> workers_;
+};
+
+/// 按 [0,n) 分块并行（任务数很小时不并行，省线程开销）。
+template <typename Fn>
+void attn_parallel(int64_t n, Fn&& fn) {
+    AttnPool::instance().parallel_for(
+        n, [&fn](int64_t a, int64_t b) { fn(a, b); });
+}
+
+}  // namespace
+
+/// 供 attention_forward.cpp 的 sparse_attn_batch 复用同一个线程池。
+void attn_parallel_ranges(
+    int64_t n, const std::function<void(int64_t, int64_t)>& fn) {
+    AttnPool::instance().parallel_for(n, fn);
+}
+
 void sparse_attn(const float* q, const float* kv, const float* attn_sink,
                  const int32_t* topk_idxs, int32_t n_queries, int32_t n_kv,
                  int32_t n_heads, int32_t head_dim, int32_t topk,
                  float softmax_scale, float* out) {
     const int64_t q_stride = static_cast<int64_t>(n_heads) * head_dim;
-    const int64_t o_stride = q_stride;
+    const int64_t total = static_cast<int64_t>(n_queries) * n_heads;
 
-    for (int32_t m = 0; m < n_queries; ++m) {
-        const float* qm = q + static_cast<int64_t>(m) * q_stride;
-        float* om = out + static_cast<int64_t>(m) * o_stride;
-        const int32_t* idx = topk_idxs + static_cast<int64_t>(m) * topk;
+    // 并行化：每个 (query, head) 完全独立（smax/ssum/oh 都是自己的），
+    // 所以按 (m,h) 拆分——每个 (m,h) 内部仍是 t 递增、d 递增的原次序，
+    // 结果与串行版逐位相同。
+    attn_parallel(total, [&](int64_t b0, int64_t b1) {
+        for (int64_t ji = b0; ji < b1; ++ji) {
+            const int32_t m = static_cast<int32_t>(ji / n_heads);
+            const int32_t h = static_cast<int32_t>(ji % n_heads);
+            const float* qh = q + static_cast<int64_t>(m) * q_stride +
+                              static_cast<int64_t>(h) * head_dim;
+            float* oh = out + static_cast<int64_t>(m) * q_stride +
+                        static_cast<int64_t>(h) * head_dim;
+            const int32_t* row = topk_idxs + static_cast<int64_t>(m) * topk;
 
-        // 每个头独立的 running max / sum
-        std::vector<float> scores_max(static_cast<size_t>(n_heads), kNegHuge);
-        std::vector<float> sum_exp(static_cast<size_t>(n_heads), 0.0f);
+            float smax = kNegHuge;
+            float ssum = 0.0f;
+            std::memset(oh, 0, static_cast<size_t>(head_dim) * sizeof(float));
 
-        // 输出累加器清零（对应 T.clear(acc_o)）
-        for (int32_t h = 0; h < n_heads; ++h) {
-            float* oh = om + static_cast<int64_t>(h) * head_dim;
-            for (int32_t d = 0; d < head_dim; ++d) oh[d] = 0.0f;
-        }
+            for (int32_t t = 0; t < topk; ++t) {
+                const int32_t kvi = row[t];
+                if (kvi < 0 || kvi >= n_kv) continue;   // -1 表示无内容
+                const float* kvt = kv + static_cast<int64_t>(kvi) * head_dim;
 
-        // ---- online softmax 主循环（逐 KV 位置，等价于 kernel 的分块）----
-        for (int32_t t = 0; t < topk; ++t) {
-            const int32_t kvi = idx[t];
-            if (kvi < 0 || kvi >= n_kv) continue;   // -1 表示无内容
-
-            const float* kvt = kv + static_cast<int64_t>(kvi) * head_dim;
-
-            for (int32_t h = 0; h < n_heads; ++h) {
-                const float* qh = qm + static_cast<int64_t>(h) * head_dim;
-
-                // score = dot(q, k) * scale
                 float acc = 0.0f;
                 for (int32_t d = 0; d < head_dim; ++d) {
-                    acc += static_cast<float>(qh[d]) * kvt[d];
+                    acc += qh[d] * kvt[d];
                 }
-                const float s = static_cast<float>(acc) * softmax_scale;
+                const float sv = acc * softmax_scale;
 
-                // ---- online 更新 ----
-                // 新 max = max(旧 max, s)
-                const float new_max = std::max(scores_max[static_cast<size_t>(h)], s);
-                // 缩放因子 = exp(旧 max - 新 max)
-                const float scale = std::exp(
-                    scores_max[static_cast<size_t>(h)] - new_max);
-                // 当前项权重
-                const float w = std::exp(s - new_max);
-
-                sum_exp[static_cast<size_t>(h)] =
-                    sum_exp[static_cast<size_t>(h)] * scale + w;
-
-                // 已有输出按 scale 缩放，再加上 w * kv
-                float* oh = om + static_cast<int64_t>(h) * head_dim;
-                for (int32_t d = 0; d < head_dim; ++d) {
-                    oh[d] = oh[d] * scale + w * kvt[d];
-                }
-
-                scores_max[static_cast<size_t>(h)] = new_max;
+                const float new_max = std::max(smax, sv);
+                const float sc = std::exp(smax - new_max);
+                const float w = std::exp(sv - new_max);
+                ssum = ssum * sc + w;
+                attn_rescale_axpy(oh, kvt, sc, w, head_dim);
+                smax = new_max;
             }
-        }
 
-        // ---- attn_sink 加进**分母**（kernel.py:382）----
-        // for i in T.Parallel(h): sum_exp[i] += T.exp(attn_sink[i] - scores_max[i])
-        for (int32_t h = 0; h < n_heads; ++h) {
             const float sink = attn_sink ? attn_sink[h] : kNegHuge;
-            sum_exp[static_cast<size_t>(h)] +=
-                std::exp(sink - scores_max[static_cast<size_t>(h)]);
-        }
+            ssum += std::exp(sink - smax);
 
-        // ---- 归一化 ----
-        for (int32_t h = 0; h < n_heads; ++h) {
-            float* oh = om + static_cast<int64_t>(h) * head_dim;
-            const float d = sum_exp[static_cast<size_t>(h)];
-            if (d > 0.0f) {
-                const float inv = 1.0f / d;
-                for (int32_t dd = 0; dd < head_dim; ++dd) oh[dd] *= inv;
+            if (ssum > 0.0f) {
+                const float inv = 1.0f / ssum;
+                attn_scale(oh, inv, head_dim);
             } else {
-                // 全无效索引 + 无 sink 支撑：输出全零（与训练 kernel 约定一致）
-                for (int32_t dd = 0; dd < head_dim; ++dd) oh[dd] = 0.0f;
+                std::memset(oh, 0,
+                            static_cast<size_t>(head_dim) * sizeof(float));
             }
         }
-    }
+    });
 }
 
 void window_topk_idxs(int32_t window_size, int32_t seqlen, int64_t start_pos,

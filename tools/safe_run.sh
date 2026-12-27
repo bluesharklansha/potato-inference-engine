@@ -38,6 +38,24 @@ if [ "${SAFE_SKIP_CLEAN:-0}" != "1" ]; then
   fi
 fi
 
+# ---- 前置：GPU 软锁（与子 Agent 的约定，靠自觉遵守）----
+# 同一台机器上可能有多个 Agent 都在跑 GPU 测试 —— 互相抢显存/PCIe 会让数字作废。
+# 约定：跑 GPU 测试前 `gpu_lock.sh acquire <owner>`，跑完 release。
+# 这里只做「有人持有锁时不抢」的提示。
+LOCK_SH="$(dirname "$0")/gpu_lock.sh"
+if [ "${SAFE_SKIP_LOCK:-0}" != "1" ] && [ -f "$LOCK_SH" ]; then
+  if ! bash "$LOCK_SH" status >/dev/null 2>&1; then
+    echo "[闸门] GPU 软锁被占用："
+    bash "$LOCK_SH" status 2>&1 | sed 's/^/  /'
+    if [ "${SAFE_ALLOW_BUSY:-0}" != "1" ]; then
+      echo "[闸门] 另一个 Agent 在用 GPU。等它 release（或 gpu_lock.sh wait <owner>），"
+      echo "[闸门] 确认无影响可 SAFE_ALLOW_BUSY=1 强制；跳过检查 SAFE_SKIP_LOCK=1。"
+      exit 3
+    fi
+    echo "[闸门] SAFE_ALLOW_BUSY=1，继续（可能互相干扰）"
+  fi
+fi
+
 WARM=0
 [ "${SAFE_WARM_UP:-1}" != "0" ] && WARM=1
 MIN_FREE_MB="${SAFE_MIN_FREE_MB:-2048}"

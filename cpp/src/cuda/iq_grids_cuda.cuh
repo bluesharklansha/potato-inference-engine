@@ -2073,7 +2073,7 @@ __device__ int8_t kIQ1SGridCuda[2048][8] = {
 // 256 项，每项 8 个 byte（0..255 的网格值）。
 // 旧的 kQuadGridDev[16][8] 只有 16 项且是 {-1,0,1}，完全不对。
 // IQ2_XXS 占 34.80 GiB（总权重 30.5%），影响全部专家的 down。
-__device__ uint8_t kIQ2XXSGridCuda[256][8] = {
+__device__ alignas(16) uint8_t kIQ2XXSGridCuda[256][8] = {
     {8,8,8,8,8,8,8,8},
     {43,8,8,8,8,8,8,8},
     {25,25,8,8,8,8,8,8},

@@ -93,7 +93,10 @@ __global__ __launch_bounds__(256) void gemv_iq2_xs_kernel(
             (static_cast<uint16_t>(blk.qs[qo + 1]) << 8));
         const int32_t gi = q & 511;
         const uint8_t signs = __ldg(&kSignsIQ2XSCuda[q >> 9]);
-        const uint8_t* gp = &kIQ2XSGridCuda[gi][0];
+        // 8 字节网格一次 64-bit 载入（表 alignas(16)、行 8B 对齐）；
+        // 原来 8 次 1 字节 __ldg，数值/顺序完全不变。
+        const uint64_t g64 = __ldg(reinterpret_cast<const uint64_t*>(
+            &kIQ2XSGridCuda[gi][0]));
 
         const float* xg = x + static_cast<int64_t>(bi) * kIQ2XSBlockElems +
                           sub * 8;
@@ -106,14 +109,22 @@ __global__ __launch_bounds__(256) void gemv_iq2_xs_kernel(
         const float s6 = (signs & 64u) ? -db : db;
         const float s7 = (signs & 128u) ? -db : db;
 
-        acc0 = fmaf(s0 * static_cast<float>(__ldg(gp + 0)), xg[0], acc0);
-        acc1 = fmaf(s1 * static_cast<float>(__ldg(gp + 1)), xg[1], acc1);
-        acc2 = fmaf(s2 * static_cast<float>(__ldg(gp + 2)), xg[2], acc2);
-        acc3 = fmaf(s3 * static_cast<float>(__ldg(gp + 3)), xg[3], acc3);
-        acc0 = fmaf(s4 * static_cast<float>(__ldg(gp + 4)), xg[4], acc0);
-        acc1 = fmaf(s5 * static_cast<float>(__ldg(gp + 5)), xg[5], acc1);
-        acc2 = fmaf(s6 * static_cast<float>(__ldg(gp + 6)), xg[6], acc2);
-        acc3 = fmaf(s7 * static_cast<float>(__ldg(gp + 7)), xg[7], acc3);
+        acc0 = fmaf(s0 * static_cast<float>(static_cast<uint8_t>(g64 >> 0)),
+                    xg[0], acc0);
+        acc1 = fmaf(s1 * static_cast<float>(static_cast<uint8_t>(g64 >> 8)),
+                    xg[1], acc1);
+        acc2 = fmaf(s2 * static_cast<float>(static_cast<uint8_t>(g64 >> 16)),
+                    xg[2], acc2);
+        acc3 = fmaf(s3 * static_cast<float>(static_cast<uint8_t>(g64 >> 24)),
+                    xg[3], acc3);
+        acc0 = fmaf(s4 * static_cast<float>(static_cast<uint8_t>(g64 >> 32)),
+                    xg[4], acc0);
+        acc1 = fmaf(s5 * static_cast<float>(static_cast<uint8_t>(g64 >> 40)),
+                    xg[5], acc1);
+        acc2 = fmaf(s6 * static_cast<float>(static_cast<uint8_t>(g64 >> 48)),
+                    xg[6], acc2);
+        acc3 = fmaf(s7 * static_cast<float>(static_cast<uint8_t>(g64 >> 56)),
+                    xg[7], acc3);
     }
 
     __shared__ float sdata[256];
@@ -192,7 +203,8 @@ __global__ __launch_bounds__(256) void gemv_iq2_s_kernel(
                                    << (8 - 2 * l)) &
                                   0x300));
         const uint8_t signs = blk.qs[32 + qi];
-        const uint8_t* gp = &kIQ2SGridCuda[idx][0];
+        const uint64_t g64 = __ldg(reinterpret_cast<const uint64_t*>(
+            &kIQ2SGridCuda[idx][0]));
 
         const float* xg = x + static_cast<int64_t>(bi) * kIQ2SBlockElems +
                           sub * 8;
@@ -205,14 +217,22 @@ __global__ __launch_bounds__(256) void gemv_iq2_s_kernel(
         const float s6 = (signs & 64u) ? -db : db;
         const float s7 = (signs & 128u) ? -db : db;
 
-        acc0 = fmaf(s0 * static_cast<float>(__ldg(gp + 0)), xg[0], acc0);
-        acc1 = fmaf(s1 * static_cast<float>(__ldg(gp + 1)), xg[1], acc1);
-        acc2 = fmaf(s2 * static_cast<float>(__ldg(gp + 2)), xg[2], acc2);
-        acc3 = fmaf(s3 * static_cast<float>(__ldg(gp + 3)), xg[3], acc3);
-        acc0 = fmaf(s4 * static_cast<float>(__ldg(gp + 4)), xg[4], acc0);
-        acc1 = fmaf(s5 * static_cast<float>(__ldg(gp + 5)), xg[5], acc1);
-        acc2 = fmaf(s6 * static_cast<float>(__ldg(gp + 6)), xg[6], acc2);
-        acc3 = fmaf(s7 * static_cast<float>(__ldg(gp + 7)), xg[7], acc3);
+        acc0 = fmaf(s0 * static_cast<float>(static_cast<uint8_t>(g64 >> 0)),
+                    xg[0], acc0);
+        acc1 = fmaf(s1 * static_cast<float>(static_cast<uint8_t>(g64 >> 8)),
+                    xg[1], acc1);
+        acc2 = fmaf(s2 * static_cast<float>(static_cast<uint8_t>(g64 >> 16)),
+                    xg[2], acc2);
+        acc3 = fmaf(s3 * static_cast<float>(static_cast<uint8_t>(g64 >> 24)),
+                    xg[3], acc3);
+        acc0 = fmaf(s4 * static_cast<float>(static_cast<uint8_t>(g64 >> 32)),
+                    xg[4], acc0);
+        acc1 = fmaf(s5 * static_cast<float>(static_cast<uint8_t>(g64 >> 40)),
+                    xg[5], acc1);
+        acc2 = fmaf(s6 * static_cast<float>(static_cast<uint8_t>(g64 >> 48)),
+                    xg[6], acc2);
+        acc3 = fmaf(s7 * static_cast<float>(static_cast<uint8_t>(g64 >> 56)),
+                    xg[7], acc3);
     }
 
     __shared__ float sdata[256];
@@ -291,8 +311,10 @@ __global__ __launch_bounds__(256) void gemv_iq3_xxs_kernel(
             __ldg(&kSignsIQ2XSCuda[(aux32 >> (7 * l)) & 127u]);
 
         const int32_t qo = ib32 * 8 + 2 * l;
-        const uint8_t* gp1 = &kIQ3XXSGridCuda[blk.qs[qo]][0];
-        const uint8_t* gp2 = &kIQ3XXSGridCuda[blk.qs[qo + 1]][0];
+        const uint32_t g1 = __ldg(reinterpret_cast<const uint32_t*>(
+            &kIQ3XXSGridCuda[blk.qs[qo]][0]));
+        const uint32_t g2 = __ldg(reinterpret_cast<const uint32_t*>(
+            &kIQ3XXSGridCuda[blk.qs[qo + 1]][0]));
 
         const float* xg = x + static_cast<int64_t>(bi) * kIQ3XXSBlockElems +
                           sub * 8;
@@ -305,14 +327,22 @@ __global__ __launch_bounds__(256) void gemv_iq3_xxs_kernel(
         const float s6 = (signs & 64u) ? -db : db;
         const float s7 = (signs & 128u) ? -db : db;
 
-        acc0 = fmaf(s0 * static_cast<float>(__ldg(gp1 + 0)), xg[0], acc0);
-        acc1 = fmaf(s1 * static_cast<float>(__ldg(gp1 + 1)), xg[1], acc1);
-        acc2 = fmaf(s2 * static_cast<float>(__ldg(gp1 + 2)), xg[2], acc2);
-        acc3 = fmaf(s3 * static_cast<float>(__ldg(gp1 + 3)), xg[3], acc3);
-        acc0 = fmaf(s4 * static_cast<float>(__ldg(gp2 + 0)), xg[4], acc0);
-        acc1 = fmaf(s5 * static_cast<float>(__ldg(gp2 + 1)), xg[5], acc1);
-        acc2 = fmaf(s6 * static_cast<float>(__ldg(gp2 + 2)), xg[6], acc2);
-        acc3 = fmaf(s7 * static_cast<float>(__ldg(gp2 + 3)), xg[7], acc3);
+        acc0 = fmaf(s0 * static_cast<float>(static_cast<uint8_t>(g1 >> 0)),
+                    xg[0], acc0);
+        acc1 = fmaf(s1 * static_cast<float>(static_cast<uint8_t>(g1 >> 8)),
+                    xg[1], acc1);
+        acc2 = fmaf(s2 * static_cast<float>(static_cast<uint8_t>(g1 >> 16)),
+                    xg[2], acc2);
+        acc3 = fmaf(s3 * static_cast<float>(static_cast<uint8_t>(g1 >> 24)),
+                    xg[3], acc3);
+        acc0 = fmaf(s4 * static_cast<float>(static_cast<uint8_t>(g2 >> 0)),
+                    xg[4], acc0);
+        acc1 = fmaf(s5 * static_cast<float>(static_cast<uint8_t>(g2 >> 8)),
+                    xg[5], acc1);
+        acc2 = fmaf(s6 * static_cast<float>(static_cast<uint8_t>(g2 >> 16)),
+                    xg[6], acc2);
+        acc3 = fmaf(s7 * static_cast<float>(static_cast<uint8_t>(g2 >> 24)),
+                    xg[7], acc3);
     }
 
     __shared__ float sdata[256];

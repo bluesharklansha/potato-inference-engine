@@ -4,6 +4,7 @@
 #include "csa2_compress.hpp"
 
 #include "act_quant_fp4.hpp"
+#include "cpu_lane_pool.hpp"
 #include "rope_freq.hpp"
 
 #include <cmath>
@@ -14,6 +15,81 @@ namespace dsv41 {
 
 namespace {
 
+/// DSV41_NO_ACTQ 只读一次（MSVC getenv 每次 ~5us；原来在每头/每层的
+/// 压缩与 indexer 路径里重复调用）。
+inline bool no_actq_env() {
+    static const bool v = (std::getenv("DSV41_NO_ACTQ") != nullptr);
+    return v;
+}
+
+/// 压缩/indexer 侧的 RoPE 系数缓存（与 attention_forward 的 RopeCache 同法）。
+///
+/// 原实现每次 rope_tail 都对每个 (i) 重算 rope_freq_yarn（pow+log）和
+/// cos/sin：indexer 每层 32 个头各自调一次 -> 1024 个频率 + 2048 次
+/// 超越函数/层；compress latent 与 index key 还各一次。
+/// freq 只依赖 (rot_dim, theta)；cos/sin 只依赖 (rot_dim, theta, pos)。
+/// 双槽 LRU 覆盖本模型的两种交替 key（indexer 的 pos 与压缩的
+/// pos+1-ratio），逐位不变（同参数同 libm 调用，只算一次）。
+struct CompRopeCache {
+    float theta = 0.0f;
+    int32_t rot_dim = 0;
+    int64_t pos = -1;
+    std::vector<float> freq, cosv, sinv;
+
+    void ensure(int32_t rd, float th, int64_t p) {
+        const int32_t half = rd / 2;
+        if (rot_dim != rd || theta != th) {
+            rot_dim = rd;
+            theta = th;
+            freq.resize(static_cast<size_t>(half));
+            for (int32_t i = 0; i < half; ++i) {
+                // compress_ratio>0 的层用 theta=160000 + YaRN(65536, factor=16)
+                const int64_t yarn_orig = (th > 10000.0f) ? 65536 : 0;
+                freq[static_cast<size_t>(i)] = rope_freq_yarn(
+                    i, rd, th, yarn_orig, /*factor=*/16.0f);
+            }
+            cosv.resize(static_cast<size_t>(half));
+            sinv.resize(static_cast<size_t>(half));
+            pos = -1;
+        }
+        if (pos != p) {
+            pos = p;
+            for (int32_t i = 0; i < half; ++i) {
+                const float ang = static_cast<float>(p) *
+                                  freq[static_cast<size_t>(i)];
+                cosv[static_cast<size_t>(i)] = std::cos(ang);
+                sinv[static_cast<size_t>(i)] = std::sin(ang);
+            }
+        }
+    }
+};
+
+struct CompRopePair {
+    CompRopeCache a, b;
+    uint64_t ta = 0, tb = 0, tick = 0;
+
+    CompRopeCache& pick(int32_t rd, float th) {
+        if (a.rot_dim == rd && a.theta == th) {
+            ta = ++tick;
+            return a;
+        }
+        if (b.rot_dim == rd && b.theta == th) {
+            tb = ++tick;
+            return b;
+        }
+        if (ta <= tb) {
+            ta = ++tick;
+            a.theta = 0.0f;   // 未命中强制 ensure 重算 freq
+            return a;
+        }
+        tb = ++tick;
+        b.theta = 0.0f;
+        return b;
+    }
+};
+
+CompRopePair g_comp_rope;
+
 /// 对向量尾部 rot_dim 维施加 RoPE（与 attention_forward 里的一致）
 void rope_tail(float* v, int32_t total, int32_t rot_dim, int64_t pos,
                float theta, bool inverse) {
@@ -21,15 +97,14 @@ void rope_tail(float* v, int32_t total, int32_t rot_dim, int64_t pos,
     const int32_t offset = total - rot_dim;
     const int32_t half = rot_dim / 2;
     float* r = v + offset;
+    CompRopeCache& cache = g_comp_rope.pick(rot_dim, theta);
+    cache.ensure(rot_dim, theta, pos);
+    const float* cvt = cache.cosv.data();
+    const float* svt = cache.sinv.data();
     for (int32_t i = 0; i < half; ++i) {
-        // compress_ratio>0 的层用 theta=160000 + YaRN(65536, factor=16)
-        // （官方 precompute_freqs_cis 的 original_seq_len 分支）。
-        const int64_t yarn_orig = (theta > 10000.0f) ? 65536 : 0;
-        const float freq =
-            rope_freq_yarn(i, rot_dim, theta, yarn_orig, /*factor=*/16.0f);
-        const float ang = static_cast<float>(pos) * freq;
-        const float c = std::cos(ang);
-        const float s = inverse ? -std::sin(ang) : std::sin(ang);
+        const float c = cvt[i];
+        const float s0 = svt[i];
+        const float s = inverse ? -s0 : s0;
         // 配对方式必须与官方一致：相邻配对 (x[2i], x[2i+1])，
         // 不是前后半配对。见 attention_forward.cpp 里 rope_tail 的说明。
         const float a = r[2 * i];
@@ -120,6 +195,74 @@ void CompressWorkspace::reserve(const CompressParams& p) {
     row_buf.resize(static_cast<size_t>(std::max(p.dim, p.head_dim)));
 }
 
+namespace {
+
+/// 压缩器/Indexer 的 BF16 matvec：按输出行切给常驻线程池（与 route 同法）。
+///
+/// 这些权重（indexer.attn_q_b 10.5MB/层 x8 层、compressor_kv/gate 5.2MB x7、
+/// indexer.proj 0.33MB x8）没上 GPU，原来 40 层合计 ~124MB/token 全在单线程
+/// matvec_quant 的 BF16 直通分支里，attn.comp 实测 9~10ms/token 主要就是它。
+/// 每行仍是同一个 matvec_quant(子视图) 调用 -> 逐位一致；首次调用做一次
+/// 逐位自检，不一致则退回串行。
+bool matvec_comp(const QuantWeight& w, const float* x, float* y,
+                 std::vector<float>* scratch) {
+    if (w.type_id != 30 || w.gpu != nullptr || (w.n_in & 15) != 0 ||
+        w.n_out < 64) {
+        return matvec_quant(w, x, y, scratch);
+    }
+    static const int32_t kThreads = [] {
+        const char* v = std::getenv("DSV41_COMP_THREADS");
+        int n = (v != nullptr) ? std::atoi(v) : 16;
+        if (n < 1) n = 1;
+        if (n > 32) n = 32;
+        return n;
+    }();
+    if (kThreads <= 1) return matvec_quant(w, x, y, scratch);
+    static int mode = 0;   // -1 串行 / 0 未定 / 1 并行
+    if (mode < 0) return matvec_quant(w, x, y, scratch);
+
+    const int64_t rb = w.row_bytes();
+    if (rb <= 0) return matvec_quant(w, x, y, scratch);
+    auto par = [&](const QuantWeight& ww, float* yy) {
+        const int32_t nt = kThreads;
+        CpuLanePool::instance(0).run(nt, nt, [&](int32_t t) {
+            const int64_t o0 = ww.n_out * t / nt;
+            const int64_t o1 = ww.n_out * (t + 1) / nt;
+            if (o1 <= o0) return;
+            QuantWeight sub = ww;
+            sub.data = ww.data + o0 * rb;
+            sub.n_out = o1 - o0;
+            static thread_local std::vector<float> tl;
+            matvec_quant(sub, x, yy + o0, &tl);
+        });
+    };
+    if (mode == 1) {
+        par(w, y);
+        return true;
+    }
+    par(w, y);
+    std::vector<float> sc;
+    std::vector<float> ref(static_cast<size_t>(w.n_out), 0.0f);
+    if (!matvec_quant(w, x, ref.data(), &sc)) return false;
+    const bool same =
+        std::memcmp(ref.data(), y,
+                    sizeof(float) * static_cast<size_t>(w.n_out)) == 0;
+    std::fprintf(stderr,
+                 "[COMP] 并行 BF16 matvec 自检：%s（%d 线程，%lldx%lld）\n",
+                 same ? "逐位一致" : "不一致，退回串行", kThreads,
+                 (long long)w.n_out, (long long)w.n_in);
+    if (!same) {
+        std::memcpy(y, ref.data(),
+                    sizeof(float) * static_cast<size_t>(w.n_out));
+        mode = -1;
+        return true;
+    }
+    mode = 1;
+    return true;
+}
+
+}  // namespace
+
 bool compressor_step(const CompressWeights& w, const CompressParams& p,
                      const float* x, int64_t pos, CompressWorkspace* ws,
                      float* out, std::string* error) {
@@ -136,7 +279,7 @@ bool compressor_step(const CompressWeights& w, const CompressParams& p,
     }
 
     // 1. kv = wkv(x)
-    if (!matvec_quant(w.compressor_kv, x, ws->kv_proj.data(), &ws->row_buf)) {
+    if (!matvec_comp(w.compressor_kv, x, ws->kv_proj.data(), &ws->row_buf)) {
         if (error) *error = "compressor wkv 失败";
         return false;
     }
@@ -147,8 +290,8 @@ bool compressor_step(const CompressWeights& w, const CompressParams& p,
     // 之前这里完全没做这一步，池化权重用 |kv| 顶替，压缩 KV 全错。
     bool have_gate = false;
     if (ratio > 1 && w.compressor_gate.valid()) {
-        if (matvec_quant(w.compressor_gate, x, ws->gate_proj.data(),
-                         &ws->row_buf)) {
+        if (matvec_comp(w.compressor_gate, x, ws->gate_proj.data(),
+                        &ws->row_buf)) {
             have_gate = true;
         }
     }
@@ -246,8 +389,8 @@ bool indexer_scores_layer(const CompressWeights& w, const CompressParams& p,
     }
 
     // 1. q_idx = wq_b(qr)，拆成 n_heads x head_dim
-    if (!matvec_quant(w.indexer_attn_q_b, qr, ws->q_idx.data(),
-                      &ws->row_buf)) {
+    if (!matvec_comp(w.indexer_attn_q_b, qr, ws->q_idx.data(),
+                     &ws->row_buf)) {
         if (error) *error = "indexer wq_b 失败";
         return false;
     }
@@ -271,14 +414,14 @@ bool indexer_scores_layer(const CompressWeights& w, const CompressParams& p,
         // 官方 model.py:553：fp4_act_quant(q, fp4_block_size, True)
         // 在 RoPE 之后做，block 32，e8m0（2 的幂）scale。
         // 打分（model.py:557）是在量化后的 q 上做的，这是训练时的数值约定。
-        if (std::getenv("DSV41_NO_ACTQ") == nullptr) {
+        if (!no_actq_env()) {
             fp4_quant_dequant_inplace(qh, p.index_head_dim, /*block=*/32,
                                       /*e8m0_scale=*/true);
         }
     }
 
     // 3. weights = proj(x) * (softmax_scale * n_heads^-0.5)
-    if (!matvec_quant(w.indexer_proj, x, ws->weights.data(), &ws->row_buf)) {
+    if (!matvec_comp(w.indexer_proj, x, ws->weights.data(), &ws->row_buf)) {
         if (error) *error = "indexer proj 失败";
         return false;
     }
@@ -342,7 +485,7 @@ bool write_compress_latent(LayerKvCache* cache, const float* latent,
 
     // 官方 model.py:761 的顺序是 **先 RoPE 再 fp4_act_quant**；
     // 原实现是先 fp4 再 rope（注释还把官方顺序写反了），两者不等价。
-    if (fp4_after_rope && std::getenv("DSV41_NO_ACTQ") == nullptr) {
+    if (fp4_after_rope && !no_actq_env()) {
         fp4_quant_dequant_inplace(tmp.data(), head_dim, 16);
     }
 
@@ -366,7 +509,7 @@ bool write_index_key(IndexWorkspace* ws, float* index_k_table,
     // 官方 model.py:546：fp4_act_quant(k, fp4_block_size, True)
     // 在 RoPE 之后做，block 32，e8m0 scale。
     // 顺序与官方一致：k_norm -> RoPE -> fp4 -> 写缓存。
-    if (std::getenv("DSV41_NO_ACTQ") == nullptr) {
+    if (!no_actq_env()) {
         fp4_quant_dequant_inplace(dst, index_head_dim, /*block=*/32,
                                   /*e8m0_scale=*/true);
     }

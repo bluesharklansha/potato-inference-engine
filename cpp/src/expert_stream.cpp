@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 // expert_stream.cpp
 // ============================================================================
 #include "expert_stream.hpp"
@@ -676,6 +676,13 @@ bool ExpertStream::forward_multi_x(const QuantWeight& gate,
     const int64_t bytes[3] = {gb, ub, db};
 
     // ---- 权重只装一次（这是 S2 的全部收益）----
+    //
+    // 分段计时（DSV41_ES_PROF=1）：
+    //   load = peek/ensure_resident（含 H2D 装载）
+    //   comp = 逐 token 的 gemv/swiglu/axpy 循环
+    // 用来判断 moe.experts 的 600~780 ms（n=200）是「搬」还是「算」。
+    static const bool kEsProf = std::getenv("DSV41_ES_PROF") != nullptr;
+    const auto _es_t0 = std::chrono::steady_clock::now();
     cudaStream_t st = matvec_stream();
     const void* wp[3] = {nullptr, nullptr, nullptr};
     for (int32_t tag = 0; tag < 3; ++tag) {
@@ -715,6 +722,7 @@ bool ExpertStream::forward_multi_x(const QuantWeight& gate,
         }
         wp[tag] = ptr;
     }
+    const auto _es_t1 = std::chrono::steady_clock::now();
 
     // ---- 工作缓冲：本路径自己保证分配 ----
     //
@@ -785,6 +793,23 @@ bool ExpertStream::forward_multi_x(const QuantWeight& gate,
                                st) != cudaSuccess) {
             if (error) *error = "forward_multi_x: axpy 失败";
             return false;
+        }
+    }
+    const auto _es_t2 = std::chrono::steady_clock::now();
+    if (kEsProf) {
+        static double acc_load = 0.0, acc_comp = 0.0;
+        static long long calls = 0, toks = 0;
+        acc_load += std::chrono::duration<double, std::milli>(_es_t1 - _es_t0).count();
+        acc_comp += std::chrono::duration<double, std::milli>(_es_t2 - _es_t1).count();
+        ++calls;
+        toks += n_tok;
+        if (calls % 500 == 0) {
+            std::fprintf(stderr,
+                         "[ESPROF] calls=%lld toks=%lld | load %.0f ms comp %.0f ms"
+                         " (load %.0f%%)\n",
+                         calls, toks, acc_load, acc_comp,
+                         100.0 * acc_load / (acc_load + acc_comp + 1e-9));
+            std::fflush(stderr);
         }
     }
     stats_.bytes_moved += (gb + ub + db);

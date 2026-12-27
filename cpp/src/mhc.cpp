@@ -10,6 +10,8 @@
 #include <cmath>
 #include <cstring>
 
+#include "cpu_lane_pool.hpp"
+
 namespace dsv41 {
 
 namespace {
@@ -54,13 +56,62 @@ void compute_mixes(const float* x, int32_t hc_mult, int32_t dim,
     //   元素 (in=i, out=o) 在 hc_fn[i + o * stream]。
     //   早期版本按 [mix_size, stream] 索引（row = hc_fn + r*stream），
     //   把 in/out 搞反了，会得到完全错误的 mixes。
-    for (int32_t o = 0; o < mix_size; ++o) {
-        const float* col = hc_fn + static_cast<int64_t>(o) * stream;
-        float acc = 0.0f;
-        for (int32_t i = 0; i < stream; ++i) {
-            acc += static_cast<float>(col[i]) * x[i];
+    // 8 个输出列交错推进：每列自己的累加仍严格按 i 递增（与标量版逐位一致，
+    // 因为没有 FMA 收缩、也没有重排），但 8 条独立依赖链把 add 延迟藏起来。
+    // 现在进一步把 24 列按 8 列一块分给独立线程池 instance(2)（3 个任务）：
+    // 单线程读 1.92MB/次 受单核带宽限制（实测引擎里 ~0.3ms/次），多线程
+    // 同时读不同列可提高 DRAM 带宽利用率；每列的算术次序不变 -> 逐位一致。
+    auto run_range = [&](int32_t o0, int32_t o1) {
+        int32_t o = o0;
+        for (; o + 8 <= o1; o += 8) {
+            const float* c0 = hc_fn + static_cast<int64_t>(o + 0) * stream;
+            const float* c1 = hc_fn + static_cast<int64_t>(o + 1) * stream;
+            const float* c2 = hc_fn + static_cast<int64_t>(o + 2) * stream;
+            const float* c3 = hc_fn + static_cast<int64_t>(o + 3) * stream;
+            const float* c4 = hc_fn + static_cast<int64_t>(o + 4) * stream;
+            const float* c5 = hc_fn + static_cast<int64_t>(o + 5) * stream;
+            const float* c6 = hc_fn + static_cast<int64_t>(o + 6) * stream;
+            const float* c7 = hc_fn + static_cast<int64_t>(o + 7) * stream;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+            for (int32_t i = 0; i < stream; ++i) {
+                const float xi = x[i];
+                a0 += c0[i] * xi;
+                a1 += c1[i] * xi;
+                a2 += c2[i] * xi;
+                a3 += c3[i] * xi;
+                a4 += c4[i] * xi;
+                a5 += c5[i] * xi;
+                a6 += c6[i] * xi;
+                a7 += c7[i] * xi;
+            }
+            out_mixes[o + 0] = static_cast<float>(a0) * rsqrt;
+            out_mixes[o + 1] = static_cast<float>(a1) * rsqrt;
+            out_mixes[o + 2] = static_cast<float>(a2) * rsqrt;
+            out_mixes[o + 3] = static_cast<float>(a3) * rsqrt;
+            out_mixes[o + 4] = static_cast<float>(a4) * rsqrt;
+            out_mixes[o + 5] = static_cast<float>(a5) * rsqrt;
+            out_mixes[o + 6] = static_cast<float>(a6) * rsqrt;
+            out_mixes[o + 7] = static_cast<float>(a7) * rsqrt;
         }
-        out_mixes[o] = static_cast<float>(acc) * rsqrt;
+        for (; o < o1; ++o) {
+            const float* col = hc_fn + static_cast<int64_t>(o) * stream;
+            float acc = 0.0f;
+            for (int32_t i = 0; i < stream; ++i) {
+                acc += static_cast<float>(col[i]) * x[i];
+            }
+            out_mixes[o] = static_cast<float>(acc) * rsqrt;
+        }
+    };
+    const int32_t groups = (mix_size + 7) / 8;
+    if (groups <= 1) {
+        run_range(0, mix_size);
+    } else {
+        CpuLanePool::instance(2).run(groups, groups, [&](int32_t g) {
+            const int32_t o0 = g * 8;
+            const int32_t o1 = (o0 + 8 < mix_size) ? o0 + 8 : mix_size;
+            run_range(o0, o1);
+        });
     }
 }
 
